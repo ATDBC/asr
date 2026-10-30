@@ -1,3 +1,6 @@
+import pytest
+
+from funasr_transcriber.config import load_config
 from funasr_transcriber.schemas import SpeakerSegment
 from funasr_transcriber.segment_refiner import (
     align_nemotron_to_base_speakers,
@@ -135,3 +138,211 @@ def test_refine_segments_keeps_forward_takeover_without_base_head_activity():
         (1, 4200, 10000),
         (2, 10000, 15000),
     ]
+
+
+def test_align_nemotron_spawns_candidate_speaker_for_long_solo_channel():
+    # 3D-Speaker base has only 1 speaker covering the entire recording [0, 40000]
+    base = (
+        SpeakerSegment(1, 0, 40000),
+    )
+    # Nemotron isolates:
+    # Channel 1: Primary speaker, speaks [0, 10000] and [30000, 40000] (20s total)
+    # Channel 2: Dialogue partner (like Li Yifeng), speaks [10000, 30000] (20s total, 100% solo, 0% concurrency with Ch 1)
+    nem = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 30000),
+        SpeakerSegment(1, 30000, 40000),
+    )
+
+    mapping, aligned = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        enable_dynamic_spawning=True,
+        spawn_min_total_ms=15000,
+        spawn_min_solo_ratio=0.70,
+        spawn_max_concurrent_ratio=0.25,
+    )
+
+    # Base speaker 1 is matched to Channel 1 (top overlap)
+    assert mapping[1] == 1
+    # Channel 2 qualifies for dynamic candidate speaker spawning: max(base_spks) + 1 = 2
+    assert mapping[2] == 2
+    # Check aligned segments reflect spawned candidate speaker
+    ch2_segments = [s for s in aligned if s.speaker_id == 2]
+    assert len(ch2_segments) == 1
+    assert ch2_segments[0].start_ms == 10000
+    assert ch2_segments[0].end_ms == 30000
+
+
+def test_align_nemotron_projects_or_discards_short_noise_channel():
+    base = (
+        SpeakerSegment(1, 0, 30000),
+    )
+    # Nemotron:
+    # Channel 1: [0, 30000] (primary)
+    # Channel 2: [5000, 8000] (3.0s < 15.0s, short speech overlapping Base 1)
+    # Channel 3: [10000, 10300] (300ms < 500ms min_overlap_ms, spurious chatter)
+    nem = (
+        SpeakerSegment(1, 0, 30000),
+        SpeakerSegment(2, 5000, 8000),
+        SpeakerSegment(3, 10000, 10300),
+    )
+
+    mapping, aligned = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        min_overlap_ms=500,
+        min_purity=0.50,
+        enable_dynamic_spawning=True,
+        spawn_min_total_ms=15000,
+    )
+
+    assert mapping[1] == 1
+    # Channel 2 fails duration threshold (3s < 15s) -> does NOT spawn, projects to Base 1
+    assert mapping[2] == 1
+    # Channel 3 fails min_overlap_ms (300ms < 500ms) -> discarded
+    assert 3 not in mapping
+    # Total unique mapped speakers remains strictly 1 (no inflation)
+    assert set(mapping.values()) == {1}
+
+
+def test_align_nemotron_dynamic_spawning_disabled_falls_back_to_projection():
+    base = (
+        SpeakerSegment(1, 0, 40000),
+    )
+    nem = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 30000),  # 20s solo speech
+        SpeakerSegment(1, 30000, 40000),
+    )
+
+    # When enable_dynamic_spawning is False, unassigned Channel 2 projects to dominant Base 1
+    mapping, aligned = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        enable_dynamic_spawning=False,
+    )
+
+    assert mapping[1] == 1
+    assert mapping[2] == 1
+    assert set(mapping.values()) == {1}
+
+
+def test_align_nemotron_rejects_spawning_when_concurrency_exceeds_threshold():
+    base = (
+        SpeakerSegment(1, 0, 30000),
+    )
+    # Channel 1: [0, 30000]
+    # Channel 2: [0, 20000] (20s duration >= 15s, but 100% concurrent with Channel 1, solo ratio = 0.0)
+    nem = (
+        SpeakerSegment(1, 0, 30000),
+        SpeakerSegment(2, 0, 20000),
+    )
+
+    mapping, _ = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        enable_dynamic_spawning=True,
+        spawn_min_total_ms=15000,
+        spawn_min_solo_ratio=0.70,
+        spawn_max_concurrent_ratio=0.25,
+    )
+
+    assert mapping[1] == 1
+    # High concurrency prevents spawning, Channel 2 projects to Base 1
+    assert mapping[2] == 1
+    assert set(mapping.values()) == {1}
+
+
+def test_align_nemotron_spawns_multiple_candidate_speakers_incrementally():
+    base = (
+        SpeakerSegment(1, 0, 60000),
+        SpeakerSegment(2, 60000, 80000),
+    )
+    # Nemotron:
+    # Channel 1: [0, 20000] (matches Base 1)
+    # Channel 2: [60000, 80000] (matches Base 2)
+    # Channel 3: [20500, 39500] (19.0s solo -> qualifies, spawns max(1,2)+1 = 3)
+    # Channel 4: [40500, 58500] (18.0s solo -> qualifies, spawns 4)
+    nem = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(3, 20500, 39500),
+        SpeakerSegment(4, 40500, 58500),
+        SpeakerSegment(2, 60000, 80000),
+    )
+
+    mapping, aligned = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        enable_dynamic_spawning=True,
+        spawn_min_total_ms=15000,
+        spawn_min_solo_ratio=0.70,
+        spawn_max_concurrent_ratio=0.25,
+    )
+
+    assert mapping[1] == 1
+    assert mapping[2] == 2
+    assert mapping[3] == 3
+    assert mapping[4] == 4
+    assert set(mapping.values()) == {1, 2, 3, 4}
+
+
+def test_align_nemotron_hungarian_1to1_unchanged():
+    base = (
+        SpeakerSegment(1, 0, 5000),
+        SpeakerSegment(2, 5000, 10000),
+    )
+    nem = (
+        SpeakerSegment(1, 5000, 10000),
+        SpeakerSegment(2, 0, 5000),
+    )
+    mapping, aligned = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        enable_dynamic_spawning=True,
+    )
+    assert mapping == {1: 2, 2: 1}
+    assert [s.speaker_id for s in aligned] == [1, 2]
+
+
+def test_nemotron_config_dynamic_spawning_defaults_and_validation():
+    cfg = load_config()
+    assert cfg.nemotron.enable_dynamic_spawning is True
+    assert cfg.nemotron.spawn_min_total_ms == 15000
+    assert cfg.nemotron.spawn_min_solo_ratio == 0.70
+    assert cfg.nemotron.spawn_max_concurrent_ratio == 0.25
+    assert cfg.nemotron.enable_coverage_guard is True
+    assert cfg.nemotron.guard_min_interval_ms == 1000
+    assert cfg.nemotron.min_base_retention_ratio == 0.50
+
+    custom = load_config(cli_overrides={
+        "nemotron.enable_dynamic_spawning": False,
+        "nemotron.spawn_min_total_ms": 20000,
+        "nemotron.spawn_min_solo_ratio": 0.80,
+        "nemotron.spawn_max_concurrent_ratio": 0.15,
+        "nemotron.enable_coverage_guard": False,
+        "nemotron.guard_min_interval_ms": 1500,
+        "nemotron.min_base_retention_ratio": 0.60,
+    })
+    assert custom.nemotron.enable_dynamic_spawning is False
+    assert custom.nemotron.spawn_min_total_ms == 20000
+    assert custom.nemotron.spawn_min_solo_ratio == 0.80
+    assert custom.nemotron.spawn_max_concurrent_ratio == 0.15
+    assert custom.nemotron.enable_coverage_guard is False
+    assert custom.nemotron.guard_min_interval_ms == 1500
+    assert custom.nemotron.min_base_retention_ratio == 0.60
+
+    with pytest.raises(ValueError, match="spawn_min_total_ms must be positive"):
+        load_config(cli_overrides={"nemotron.spawn_min_total_ms": 0})
+
+    with pytest.raises(ValueError, match="spawn_min_solo_ratio must stay within 0..1"):
+        load_config(cli_overrides={"nemotron.spawn_min_solo_ratio": 1.5})
+
+    with pytest.raises(ValueError, match="spawn_max_concurrent_ratio must stay within 0..1"):
+        load_config(cli_overrides={"nemotron.spawn_max_concurrent_ratio": -0.1})
+
+    with pytest.raises(ValueError, match="guard_min_interval_ms must be positive"):
+        load_config(cli_overrides={"nemotron.guard_min_interval_ms": 0})
+
+    with pytest.raises(ValueError, match="min_base_retention_ratio must stay within 0..1"):
+        load_config(cli_overrides={"nemotron.min_base_retention_ratio": 1.2})

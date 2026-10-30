@@ -55,6 +55,13 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "clause_reassembly": False,
         "min_interruption_ratio": 0.50,
         "min_clause_ms": 400,
+        "enable_dynamic_spawning": True,
+        "spawn_min_total_ms": 15000,
+        "spawn_min_solo_ratio": 0.70,
+        "spawn_max_concurrent_ratio": 0.25,
+        "enable_coverage_guard": True,
+        "guard_min_interval_ms": 1000,
+        "min_base_retention_ratio": 0.50,
     },
     "vad": {
         "speech_noise_thres": 0.45,
@@ -159,6 +166,13 @@ class NemotronConfig:
     clause_reassembly: bool = False
     min_interruption_ratio: float = 0.50
     min_clause_ms: int = 400
+    enable_dynamic_spawning: bool = True
+    spawn_min_total_ms: int = 15000
+    spawn_min_solo_ratio: float = 0.70
+    spawn_max_concurrent_ratio: float = 0.25
+    enable_coverage_guard: bool = True
+    guard_min_interval_ms: int = 1000
+    min_base_retention_ratio: float = 0.50
 
 
 @dataclass(frozen=True, slots=True)
@@ -413,6 +427,27 @@ def _build(values: dict[str, dict[str, Any]]) -> AppConfig:
                 values["nemotron"].get("min_interruption_ratio", 0.50)
             ),
             min_clause_ms=int(values["nemotron"].get("min_clause_ms", 400)),
+            enable_dynamic_spawning=bool(
+                values["nemotron"].get("enable_dynamic_spawning", True)
+            ),
+            spawn_min_total_ms=int(
+                values["nemotron"].get("spawn_min_total_ms", 15000)
+            ),
+            spawn_min_solo_ratio=float(
+                values["nemotron"].get("spawn_min_solo_ratio", 0.70)
+            ),
+            spawn_max_concurrent_ratio=float(
+                values["nemotron"].get("spawn_max_concurrent_ratio", 0.25)
+            ),
+            enable_coverage_guard=bool(
+                values["nemotron"].get("enable_coverage_guard", True)
+            ),
+            guard_min_interval_ms=int(
+                values["nemotron"].get("guard_min_interval_ms", 1000)
+            ),
+            min_base_retention_ratio=float(
+                values["nemotron"].get("min_base_retention_ratio", 0.50)
+            ),
         ),
         vad=VadConfig(
             speech_noise_thres=float(values["vad"]["speech_noise_thres"]),
@@ -515,6 +550,16 @@ def validate(config: AppConfig) -> AppConfig:
         raise ValueError("Nemotron min_interruption_ratio must stay within 0..1")
     if config.nemotron.min_clause_ms <= 0:
         raise ValueError("Nemotron min_clause_ms must be positive")
+    if config.nemotron.spawn_min_total_ms <= 0:
+        raise ValueError("Nemotron spawn_min_total_ms must be positive")
+    if not (0.0 <= config.nemotron.spawn_min_solo_ratio <= 1.0):
+        raise ValueError("Nemotron spawn_min_solo_ratio must stay within 0..1")
+    if not (0.0 <= config.nemotron.spawn_max_concurrent_ratio <= 1.0):
+        raise ValueError("Nemotron spawn_max_concurrent_ratio must stay within 0..1")
+    if config.nemotron.guard_min_interval_ms <= 0:
+        raise ValueError("Nemotron guard_min_interval_ms must be positive")
+    if not (0.0 <= config.nemotron.min_base_retention_ratio <= 1.0):
+        raise ValueError("Nemotron min_base_retention_ratio must stay within 0..1")
     if diarization.backend == "3d_speaker":
         if not 1 <= diarization.min_speakers <= diarization.max_speakers <= 10:
             raise ValueError("min_speakers/max_speakers must stay within 1..10")

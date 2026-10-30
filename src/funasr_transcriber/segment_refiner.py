@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
@@ -11,19 +11,82 @@ from scipy.optimize import linear_sum_assignment
 from .schemas import SpeakerSegment
 
 
+def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or contiguous intervals (start_ms, end_ms)."""
+    valid = [(s, e) for s, e in intervals if e > s]
+    if not valid:
+        return []
+    sorted_ivs = sorted(valid, key=lambda x: (x[0], x[1]))
+    merged = [sorted_ivs[0]]
+    for s, e in sorted_ivs[1:]:
+        last_s, last_e = merged[-1]
+        if s <= last_e:
+            merged[-1] = (last_s, max(last_e, e))
+        else:
+            merged.append((s, e))
+    return merged
+
+
+def _compute_channel_profiles(
+    nemotron_segments: Sequence[SpeakerSegment],
+) -> dict[int, dict[str, Any]]:
+    """Compute per-channel intervals, total duration, and solo duration."""
+    channels = sorted({s.speaker_id for s in nemotron_segments})
+    channel_intervals: dict[int, list[tuple[int, int]]] = {}
+    for c in channels:
+        channel_intervals[c] = _merge_intervals(
+            [(s.start_ms, s.end_ms) for s in nemotron_segments if s.speaker_id == c]
+        )
+
+    profiles: dict[int, dict[str, Any]] = {}
+    for c in channels:
+        c_ivs = channel_intervals[c]
+        tot_ms = sum(e - s for s, e in c_ivs)
+
+        other_raw: list[tuple[int, int]] = []
+        for other_c, ivs in channel_intervals.items():
+            if other_c != c:
+                other_raw.extend(ivs)
+        other_merged = _merge_intervals(other_raw)
+
+        concurrent_ms = 0
+        for cs, ce in c_ivs:
+            for os, oe in other_merged:
+                ov = min(ce, oe) - max(cs, os)
+                if ov > 0:
+                    concurrent_ms += ov
+
+        solo_ms = max(0, tot_ms - concurrent_ms)
+        solo_ratio = solo_ms / tot_ms if tot_ms > 0 else 0.0
+
+        profiles[c] = {
+            "intervals": c_ivs,
+            "total_ms": tot_ms,
+            "solo_ms": solo_ms,
+            "solo_ratio": solo_ratio,
+        }
+    return profiles
+
+
 def align_nemotron_to_base_speakers(
     base_segments: Sequence[SpeakerSegment],
     nemotron_segments: Sequence[SpeakerSegment],
     min_overlap_ms: int = 500,
     min_purity: float = 0.50,
+    *,
+    enable_dynamic_spawning: bool = True,
+    spawn_min_total_ms: int = 15000,
+    spawn_min_solo_ratio: float = 0.70,
+    spawn_max_concurrent_ratio: float = 0.25,
 ) -> tuple[dict[int, int], list[SpeakerSegment]]:
     """Map Nemotron-3 speaker channels onto 3D-Speaker authoritative speaker space.
 
-    3D-Speaker provides the authoritative global speaker clusters.
-    Nemotron channels are mapped via maximum bipartite overlap.
-    Unassigned excess Nemotron channels are projected to their dominant base
-    speaker if overlap >= min_overlap_ms and purity >= min_purity, or discarded.
-    No new speaker IDs are ever introduced.
+    3D-Speaker provides the baseline speaker clusters.
+    Primary Nemotron channels are matched via bipartite overlap (Hungarian matching).
+    Unassigned Nemotron channels are evaluated for dynamic candidate speaker spawning
+    when meeting duration and solo speech thresholds. Channels that do not qualify
+    fall back to dominant base speaker projection only if purity >= min_purity and
+    overlap >= min_overlap_ms, otherwise they are discarded.
     """
     base_spks = sorted({s.speaker_id for s in base_segments})
     nem_spks = sorted({s.speaker_id for s in nemotron_segments})
@@ -38,6 +101,7 @@ def align_nemotron_to_base_speakers(
             ov = max(0, min(b.end_ms, n.end_ms) - max(b.start_ms, n.start_ms))
             cost_matrix[i, j] += ov
 
+    profiles = _compute_channel_profiles(nemotron_segments)
     k = len(base_spks)
     m = len(nem_spks)
     mapping: dict[int, int] = {}
@@ -48,15 +112,62 @@ def align_nemotron_to_base_speakers(
         for r, c in zip(row_ind, col_ind):
             mapping[nem_spks[c]] = base_spks[r]
             assigned_cols.add(c)
-        for c in range(m):
-            if c not in assigned_cols:
-                col_ov = cost_matrix[:, c]
-                tot = float(np.sum(col_ov))
-                if tot >= min_overlap_ms:
+
+        unassigned_cols = [c for c in range(m) if c not in assigned_cols]
+        unassigned_cols.sort(
+            key=lambda c: profiles.get(nem_spks[c], {}).get("total_ms", 0),
+            reverse=True,
+        )
+
+        next_spawned_id = (max(base_spks) if base_spks else 0) + 1
+
+        for c in unassigned_cols:
+            channel_id = nem_spks[c]
+            col_ov = cost_matrix[:, c]
+            tot_ov = float(np.sum(col_ov))
+            prof = profiles.get(channel_id, {})
+            tot_ms = prof.get("total_ms", 0)
+            solo_ratio = prof.get("solo_ratio", 0.0)
+
+            should_spawn = False
+            if (
+                enable_dynamic_spawning
+                and tot_ms >= spawn_min_total_ms
+                and solo_ratio >= spawn_min_solo_ratio
+            ):
+                concurrent_with_primary_ms = 0
+                if tot_ov > 0:
                     best_r = int(np.argmax(col_ov))
-                    purity = float(col_ov[best_r]) / tot if tot > 0 else 0.0
+                    target_base_spk = base_spks[best_r]
+                    matched_col = next(
+                        (col for col in assigned_cols if mapping.get(nem_spks[col]) == target_base_spk),
+                        None,
+                    )
+                    if matched_col is not None:
+                        primary_channel = nem_spks[matched_col]
+                        p_intervals = profiles.get(primary_channel, {}).get("intervals", [])
+                        for cs, ce in prof.get("intervals", []):
+                            for ps, pe in p_intervals:
+                                ov = min(ce, pe) - max(cs, ps)
+                                if ov > 0:
+                                    concurrent_with_primary_ms += ov
+
+                concurrent_ratio = (
+                    concurrent_with_primary_ms / tot_ms if tot_ms > 0 else 0.0
+                )
+                if concurrent_ratio <= spawn_max_concurrent_ratio:
+                    should_spawn = True
+
+            if should_spawn:
+                mapping[channel_id] = next_spawned_id
+                assigned_cols.add(c)
+                next_spawned_id += 1
+            else:
+                if tot_ov >= min_overlap_ms:
+                    best_r = int(np.argmax(col_ov))
+                    purity = float(col_ov[best_r]) / tot_ov if tot_ov > 0 else 0.0
                     if purity >= min_purity:
-                        mapping[nem_spks[c]] = base_spks[best_r]
+                        mapping[channel_id] = base_spks[best_r]
     else:
         row_ind, col_ind = linear_sum_assignment(-cost_matrix)
         for r, c in zip(row_ind, col_ind):
@@ -81,6 +192,10 @@ def refine_segments_with_nemotron(
     *,
     max_overlap_ratio: float = 0.60,
     min_independent_ms: int = 250,
+    enable_dynamic_spawning: bool = True,
+    spawn_min_total_ms: int = 15000,
+    spawn_min_solo_ratio: float = 0.70,
+    spawn_max_concurrent_ratio: float = 0.25,
 ) -> tuple[tuple[SpeakerSegment, ...], dict[str, int]]:
     """Refine 3D-Speaker coarse segments with high-resolution Nemotron multi-label activity.
 
@@ -93,7 +208,12 @@ def refine_segments_with_nemotron(
         return tuple(base_segments), {"splits": 0, "inserted_count": 0}
 
     mapping, aligned_nemotron = align_nemotron_to_base_speakers(
-        base_segments, nemotron_segments
+        base_segments,
+        nemotron_segments,
+        enable_dynamic_spawning=enable_dynamic_spawning,
+        spawn_min_total_ms=spawn_min_total_ms,
+        spawn_min_solo_ratio=spawn_min_solo_ratio,
+        spawn_max_concurrent_ratio=spawn_max_concurrent_ratio,
     )
     if not aligned_nemotron:
         return tuple(base_segments), {"splits": 0, "inserted_count": 0}

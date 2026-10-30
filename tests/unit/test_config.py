@@ -405,3 +405,16 @@ def test_speaker_count_validation_rejects_out_of_bounds(invalid_val):
 def test_speaker_count_coercion_rejects_non_numeric_string():
     with pytest.raises(ValueError, match="integer or auto"):
         load_config(cli_overrides={"diarization.speaker_count": "not_a_number"})
+
+def test_config_validates_scale_ratio_damping():
+    config = load_config()
+    assert config.diarization.scale_ratio_damping == 0.50
+
+    custom = load_config(cli_overrides={'diarization.scale_ratio_damping': 0.35})
+    assert custom.diarization.scale_ratio_damping == 0.35
+
+    with pytest.raises(ValueError, match='scale_ratio_damping must stay within 0..1'):
+        load_config(cli_overrides={'diarization.scale_ratio_damping': -0.1})
+
+    with pytest.raises(ValueError, match='scale_ratio_damping must stay within 0..1'):
+        load_config(cli_overrides={'diarization.scale_ratio_damping': 1.5})

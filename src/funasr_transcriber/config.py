@@ -46,6 +46,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "merge_relative_ratio": 0.55,
         "major_cluster_min_fraction": 0.10,
         "major_cluster_merge_threshold": 0.88,
+        "scale_ratio_damping": 0.50,
     },
     "nemotron": {
         "worker_python": "/opt/funasr-transcriber/.venv-nemotron/bin/python",
@@ -147,6 +148,7 @@ class DiarizationConfig:
     merge_relative_ratio: float
     major_cluster_min_fraction: float
     major_cluster_merge_threshold: float
+    scale_ratio_damping: float = 0.50
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,6 +400,9 @@ def _build(values: dict[str, dict[str, Any]]) -> AppConfig:
             major_cluster_merge_threshold=float(
                 values["diarization"]["major_cluster_merge_threshold"]
             ),
+            scale_ratio_damping=float(
+                values["diarization"].get("scale_ratio_damping", 0.50)
+            ),
         ),
         nemotron=NemotronConfig(
             worker_python=Path(values["nemotron"]["worker_python"]).expanduser(),
@@ -535,6 +540,8 @@ def validate(config: AppConfig) -> AppConfig:
         raise ValueError("major_cluster_min_fraction must stay within 0..1")
     if not 0.0 < diarization.major_cluster_merge_threshold <= 1.0:
         raise ValueError("major_cluster_merge_threshold must stay within 0..1")
+    if not 0.0 <= diarization.scale_ratio_damping <= 1.0:
+        raise ValueError("scale_ratio_damping must stay within 0..1")
     if config.turns.merge_gap_seconds != 1.0:
         raise ValueError("merge_gap_seconds must be 1.0 in version 1")
     service = config.service

@@ -320,6 +320,7 @@ def test_explicit_aed_process_reports_per_batch_cuda_metrics(tmp_path: Path, mon
     monkeypatch.setattr(worker_module, "_cuda_peak_memory_mib", lambda: 3_000)
     monkeypatch.setattr(worker_module, "_cuda_peak_reserved_mib", lambda: 3_200)
     monkeypatch.setattr(worker_module, "_cuda_memory_allocated_mib", lambda: 2_900)
+    monkeypatch.setattr(worker_module, "_cuda_reserved_memory_mib", lambda: 0)
     times = iter((10.0, 10.5))
 
     response = _explicit_aed_process(
@@ -363,6 +364,7 @@ def test_explicit_aed_process_emits_completed_batch_event(tmp_path: Path, monkey
     monkeypatch.setattr(worker_module, "_cuda_peak_memory_mib", lambda: 3_000)
     monkeypatch.setattr(worker_module, "_cuda_peak_reserved_mib", lambda: 3_200)
     monkeypatch.setattr(worker_module, "_cuda_memory_allocated_mib", lambda: 2_900)
+    monkeypatch.setattr(worker_module, "_cuda_reserved_memory_mib", lambda: 0)
 
     events = []
     _explicit_aed_process(

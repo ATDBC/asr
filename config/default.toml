@@ -32,6 +32,7 @@ merge_min_fraction = 0.6
 merge_relative_ratio = 0.55
 major_cluster_min_fraction = 0.10
 major_cluster_merge_threshold = 0.88
+scale_ratio_damping = 0.50
 
 [nemotron]
 worker_python = "/opt/funasr-transcriber/.venv-nemotron/bin/python"

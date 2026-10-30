@@ -31,7 +31,7 @@ def seeded_cluster(
 def compute_adaptive_eigengaps(
     eig_vals: Sequence[float] | np.ndarray,
     min_num_spks: int = 1,
-    floor: float = 0.25,
+    floor: float = 0.02,
 ) -> list[float]:
     """Compute relative-scaled eigengaps for scale-invariant speaker count estimation.
 
@@ -77,6 +77,40 @@ def compute_adaptive_eigengaps(
     return scores
 
 
+# Helper functions for Stage 1 Normalized Laplacian Spectral Clustering
+def _normalized_laplacian(M):
+    import scipy.sparse
+    M_clean = np.asarray(M, dtype="float64").copy()
+    np.fill_diagonal(M_clean, 0.0)
+    M_clean = np.maximum(M_clean, 0.0)
+    d = np.sum(M_clean, axis=1)
+    mask = d > 1e-10
+    d_inv_sqrt = np.zeros_like(d)
+    d_inv_sqrt[mask] = 1.0 / np.sqrt(d[mask])
+    D_inv_sqrt = scipy.sparse.diags(d_inv_sqrt)
+    N = M_clean.shape[0]
+    return scipy.sparse.eye(N, dtype="float64") - D_inv_sqrt @ M_clean @ D_inv_sqrt
+
+
+def _normalized_spec_embs(inner, L, k_oracle=None):
+    import scipy.sparse.linalg
+    if k_oracle is None or k_oracle == "auto":
+        k_oracle = inner.k if (getattr(inner, "k", None) is not None and inner.k != "auto") else None
+    k_eval = min(inner.max_num_spks + 1, L.shape[0])
+    lambdas, eig_vecs = scipy.sparse.linalg.eigsh(L, k=k_eval, which="SM")
+    if isinstance(k_oracle, int) and k_oracle > 0:
+        num_of_spk = k_oracle
+    else:
+        lambda_gap_list = inner.getEigenGaps(
+            lambdas[inner.min_num_spks - 1 : inner.max_num_spks + 1]
+        )
+        num_of_spk = int(np.argmax(lambda_gap_list)) + inner.min_num_spks
+
+    emb = eig_vecs[:, :num_of_spk]
+    norms = np.linalg.norm(emb, axis=1, keepdims=True) + 1e-10
+    return emb / norms, num_of_spk
+
+
 def relabel_by_first_appearance(labels: list[int] | np.ndarray) -> list[int]:
     mapping: dict[int, int] = {}
     output: list[int] = []
@@ -102,6 +136,7 @@ def merge_oversegmented_clusters(
     major_cluster_min_fraction: float = 0.10,
     major_cluster_merge_threshold: float = 0.88,
     min_major_items: int = 16,
+    scale_ratio_damping: float = 0.50,
     target_speaker_count: int | None = None,
     speaker_count: int | None = None,
 ) -> list[int]:
@@ -123,10 +158,16 @@ def merge_oversegmented_clusters(
     groups = {label: list(indexes) for label, indexes in members.items()}
     if speaker_count is not None and target_speaker_count is None:
         target_speaker_count = speaker_count
+    target_count = (
+        int(target_speaker_count)
+        if isinstance(target_speaker_count, int)
+        or (isinstance(target_speaker_count, str) and target_speaker_count.isdigit())
+        else None
+    )
 
     total_items = max(1, len(labels))
     while len(groups) > 1:
-        if target_speaker_count is not None and len(groups) <= target_speaker_count:
+        if target_count is not None and len(groups) <= target_count:
             break
         ids = list(groups)
         best_pair: tuple[int, int] | None = None
@@ -135,20 +176,27 @@ def merge_oversegmented_clusters(
             for right in ids[left_index + 1:]:
                 len_left = len(groups[left])
                 len_right = len(groups[right])
+                centroid_left = normalized[groups[left]].mean(axis=0)
+                centroid_left = centroid_left / (np.linalg.norm(centroid_left) + 1e-8)
+                centroid_right = normalized[groups[right]].mean(axis=0)
+                centroid_right = centroid_right / (np.linalg.norm(centroid_right) + 1e-8)
+                centroid_sim = float(centroid_left @ centroid_right)
+
+                scale_ratio = min(len_left, len_right) / max(len_left, len_right)
+                adaptive_threshold = threshold + (
+                    major_cluster_merge_threshold - threshold
+                ) * (1.0 - scale_ratio)
                 is_major_pair = (
                     len_left >= min_major_items
                     and len_right >= min_major_items
                     and (len_left / total_items) >= major_cluster_min_fraction
                     and (len_right / total_items) >= major_cluster_min_fraction
                 )
-                if is_major_pair:
-                    centroid_left = normalized[groups[left]].mean(axis=0)
-                    centroid_left = centroid_left / (np.linalg.norm(centroid_left) + 1e-8)
-                    centroid_right = normalized[groups[right]].mean(axis=0)
-                    centroid_right = centroid_right / (np.linalg.norm(centroid_right) + 1e-8)
-                    centroid_sim = float(centroid_left @ centroid_right)
-                    if centroid_sim < major_cluster_merge_threshold:
-                        continue
+                required_sim = (
+                    major_cluster_merge_threshold if is_major_pair else adaptive_threshold
+                )
+                if centroid_sim < required_sim:
+                    continue
 
                 cross = normalized[groups[left]] @ normalized[groups[right]].T
                 value = float(cross.mean())
@@ -394,10 +442,13 @@ class SpeakerDiarizer:
         }
         cluster = self.build("cluster", self.Config(specification))
         inner = getattr(cluster, "cluster", None)
-        if inner is not None and hasattr(inner, "getEigenGaps"):
-            inner.getEigenGaps = lambda eig_vals: compute_adaptive_eigengaps(
-                eig_vals, min_num_spks=diarization.min_speakers
-            )
+        if inner is not None:
+            if hasattr(inner, "getEigenGaps"):
+                inner.getEigenGaps = lambda eig_vals: compute_adaptive_eigengaps(
+                    eig_vals, min_num_spks=diarization.min_speakers, floor=0.02
+                )
+            inner.get_laplacian = _normalized_laplacian
+            inner.get_spec_embs = lambda L, k_oracle=None: _normalized_spec_embs(inner, L, k_oracle)
         return cluster
 
     def _load_audio(self, wav_path: Path):
@@ -491,6 +542,7 @@ class SpeakerDiarizer:
                 self.config.diarization.merge_relative_ratio,
                 major_cluster_min_fraction=self.config.diarization.major_cluster_min_fraction,
                 major_cluster_merge_threshold=self.config.diarization.major_cluster_merge_threshold,
+                scale_ratio_damping=self.config.diarization.scale_ratio_damping,
                 target_speaker_count=effective_speaker_count,
             )
             labels = relabel_by_first_appearance(labels)

@@ -313,3 +313,36 @@ def test_merge_allows_merging_down_to_target_speaker_count():
         target_speaker_count=4,
     )
     assert len(set(merged)) == 4
+
+
+def test_merge_protects_minor_clusters_from_host_absorption():
+    # Major cluster has 100 items, minor cluster has 10 items (scale_ratio = 0.10).
+    # Centroid similarity is ~0.70 (well above base threshold 0.23, but below adaptive ~0.81).
+    rng = np.random.RandomState(42)
+    c0 = np.tile([1.0, 0.0], (100, 1)) + rng.normal(0, 0.02, (100, 2))
+    c1 = np.tile([0.70, 0.714], (10, 1)) + rng.normal(0, 0.02, (10, 2))
+    embeddings = np.vstack([c0, c1]).astype('float32')
+    labels = np.array([0] * 100 + [1] * 10)
+
+    # Adaptive merge guard protects the minor cluster from being swallowed
+    merged = merge_oversegmented_clusters(
+        embeddings,
+        labels,
+        threshold=0.23,
+        major_cluster_merge_threshold=0.88,
+    )
+    assert len(set(merged)) == 2
+
+
+def test_normalized_laplacian_properties():
+    from funasr_transcriber.speaker_diarization import _normalized_laplacian
+    # Construct a simple connected symmetric adjacency
+    A = np.array([[0.0, 0.9, 0.1], [0.9, 0.0, 0.8], [0.1, 0.8, 0.0]], dtype='float64')
+    L = _normalized_laplacian(A)
+    # L_sym must be symmetric and have non-negative diagonal elements <= 1.0
+    L_dense = np.asarray(L)
+    assert np.allclose(L_dense, L_dense.T)
+    assert np.all(np.diag(L_dense) >= 0.0)
+    # The smallest eigenvalue of normalized Laplacian for connected graph is 0
+    evals = np.linalg.eigvalsh(L_dense)
+    assert np.isclose(evals[0], 0.0, atol=1e-5)

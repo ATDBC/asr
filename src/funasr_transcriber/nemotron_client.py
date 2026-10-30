@@ -145,6 +145,7 @@ class NemotronWorkerClient:
     def diarize_with_resource_metrics(
         self,
         path: Path,
+        speaker_count: int | None = None,
     ) -> tuple[tuple[SpeakerSegment, ...], dict[str, object]]:
         path = Path(path)
         if not path.is_absolute():
@@ -175,8 +176,12 @@ class NemotronWorkerClient:
             )
         return segments, dict(metrics)
 
-    def diarize(self, path: Path) -> tuple[SpeakerSegment, ...]:
-        segments, _ = self.diarize_with_resource_metrics(path)
+    def diarize(
+        self,
+        path: Path,
+        speaker_count: int | None = None,
+    ) -> tuple[SpeakerSegment, ...]:
+        segments, _ = self.diarize_with_resource_metrics(path, speaker_count=speaker_count)
         return segments
 
     def resource_inventory(self) -> dict[str, object]:

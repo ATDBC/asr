@@ -91,12 +91,46 @@ class ServiceRequest:
     profile_resources: bool = False
     diagnostics_level: str = "basic"
     aed_budget_fraction: float = 1.0
+    speaker_count: int | None = None
     llm_enabled: bool = False
     nemotron_reassembly: bool = False
     llm_model: str | None = None
     llm_provider: str | None = None
     llm_base_url: str | None = None
     llm_api_key: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        data: dict[str, Any] = {
+            "id": self.identifier,
+            "action": self.action,
+        }
+        if self.job_id is not None:
+            data["job_id"] = self.job_id
+        if self.input_audio is not None:
+            data["input_audio"] = str(self.input_audio)
+        if self.output_dir is not None:
+            data["output_dir"] = str(self.output_dir)
+        if self.config_fingerprint is not None:
+            data["config_fingerprint"] = self.config_fingerprint
+        data["overwrite"] = self.overwrite
+        data["keep_intermediate"] = self.keep_intermediate
+        data["overlap_enabled"] = self.overlap_enabled
+        data["profile_resources"] = self.profile_resources
+        data["diagnostics_level"] = self.diagnostics_level
+        data["aed_budget_fraction"] = self.aed_budget_fraction
+        if self.speaker_count is not None:
+            data["speaker_count"] = self.speaker_count
+        data["llm_enabled"] = self.llm_enabled
+        data["nemotron_reassembly"] = self.nemotron_reassembly
+        if self.llm_model is not None:
+            data["llm_model"] = self.llm_model
+        if self.llm_provider is not None:
+            data["llm_provider"] = self.llm_provider
+        if self.llm_base_url is not None:
+            data["llm_base_url"] = self.llm_base_url
+        if self.llm_api_key is not None:
+            data["llm_api_key"] = self.llm_api_key
+        return data
 
 
 def config_fingerprint(config: AppConfig) -> str:
@@ -173,6 +207,22 @@ def parse_request(payload: Mapping[str, Any]) -> ServiceRequest:
     fingerprint = str(payload.get("config_fingerprint") or "").strip()
     if not fingerprint:
         raise ServiceProtocolError("submit config_fingerprint must not be empty")
+    raw_spk = payload.get("speaker_count")
+    speaker_count: int | None = None
+    if raw_spk is not None:
+        if isinstance(raw_spk, str) and raw_spk.strip().lower() in {"auto", "none", "null", ""}:
+            speaker_count = None
+        else:
+            try:
+                speaker_count = int(raw_spk)
+            except (TypeError, ValueError) as exc:
+                raise ServiceProtocolError(
+                    f"speaker_count must be an integer or auto, got {raw_spk!r}"
+                ) from exc
+            if not 1 <= speaker_count <= 10:
+                raise ServiceProtocolError(
+                    f"speaker_count must stay within 1..10, got {speaker_count}"
+                )
     return ServiceRequest(
         identifier=identifier,
         action=action,
@@ -185,6 +235,7 @@ def parse_request(payload: Mapping[str, Any]) -> ServiceRequest:
         profile_resources=_optional_bool(payload, "profile_resources"),
         diagnostics_level=_diagnostics_level(payload),
         aed_budget_fraction=_budget_fraction(payload),
+        speaker_count=speaker_count,
         llm_enabled=_optional_bool(payload, "llm_enabled"),
         nemotron_reassembly=_optional_bool(payload, "nemotron_reassembly"),
         llm_model=str(payload.get("llm_model") or "").strip() or None,
@@ -348,6 +399,8 @@ class ServiceClient:
             "llm_enabled": request.llm_enabled,
             "nemotron_reassembly": request.nemotron_reassembly,
         }
+        if request.speaker_count is not None:
+            payload["speaker_count"] = request.speaker_count
         if request.llm_model:
             payload["llm_model"] = request.llm_model
         if request.llm_provider:

@@ -300,7 +300,12 @@ def _coerce(raw: Any, sample: Any, dotted_key: str) -> Any:
     if dotted_key == "diarization.speaker_count":
         if raw is None or str(raw).strip().lower() in {"auto", "none", "null", ""}:
             return "auto"
-        return int(raw)
+        try:
+            return int(raw)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"diarization.speaker_count must be an integer or auto, got {raw!r}"
+            ) from exc
     if not isinstance(raw, str):
         return raw
     if isinstance(sample, bool):

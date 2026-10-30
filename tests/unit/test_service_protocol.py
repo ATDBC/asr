@@ -128,3 +128,55 @@ def test_speaker_backend_changes_service_fingerprint():
     normal = load_config()
     selected = load_config(cli_overrides={"diarization.backend": "nemotron3"})
     assert config_fingerprint(normal) != config_fingerprint(selected)
+
+
+def test_protocol_roundtrip_speaker_count():
+    from funasr_transcriber.service_protocol import ServiceClient, ServiceRequest
+
+    request = ServiceRequest(
+        identifier="job-sc-1",
+        action="submit",
+        input_audio=Path("/tmp/input.wav"),
+        output_dir=Path("/tmp/output"),
+        config_fingerprint="fp123",
+        speaker_count=4,
+    )
+    payload = ServiceClient._submit_payload(request)
+    assert payload["speaker_count"] == 4
+    parsed = parse_request(payload)
+    assert parsed.speaker_count == 4
+
+    # Test to_dict serialization
+    dict_payload = request.to_dict()
+    assert dict_payload["speaker_count"] == 4
+    parsed_from_dict = parse_request(dict_payload)
+    assert parsed_from_dict.speaker_count == 4
+
+
+def test_protocol_parses_speaker_count_auto():
+    request = parse_request(
+        {
+            "id": "job-sc-auto",
+            "action": "submit",
+            "input_audio": "/tmp/input.wav",
+            "output_dir": "/tmp/output",
+            "config_fingerprint": "fp123",
+            "speaker_count": "auto",
+        }
+    )
+    assert request.speaker_count is None
+
+
+@pytest.mark.parametrize("invalid_val", [0, -1, 11, 20, "invalid"])
+def test_protocol_rejects_invalid_speaker_count(invalid_val):
+    with pytest.raises(ServiceProtocolError, match="speaker_count"):
+        parse_request(
+            {
+                "id": "job-sc-invalid",
+                "action": "submit",
+                "input_audio": "/tmp/input.wav",
+                "output_dir": "/tmp/output",
+                "config_fingerprint": "fp123",
+                "speaker_count": invalid_val,
+            }
+        )

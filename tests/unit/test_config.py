@@ -376,3 +376,32 @@ def test_load_dotenv_reads_env_file(tmp_path: Path, monkeypatch):
 
     config = load_config(path=config_file)
     assert config.llm.resolve_api_key() == "test_env_key_abc"
+
+
+def test_speaker_count_configuration_and_overrides():
+    # Default is auto -> None
+    normal = load_config()
+    assert normal.diarization.speaker_count is None
+
+    # CLI override with integer
+    cfg_int = load_config(cli_overrides={"diarization.speaker_count": 4})
+    assert cfg_int.diarization.speaker_count == 4
+
+    # CLI override with integer string
+    cfg_str = load_config(cli_overrides={"diarization.speaker_count": "4"})
+    assert cfg_str.diarization.speaker_count == 4
+
+    # CLI override with 'auto'
+    cfg_auto = load_config(cli_overrides={"diarization.speaker_count": "auto"})
+    assert cfg_auto.diarization.speaker_count is None
+
+
+@pytest.mark.parametrize("invalid_val", [0, -1, 11, 25])
+def test_speaker_count_validation_rejects_out_of_bounds(invalid_val):
+    with pytest.raises(ValueError, match="min_speakers/max_speakers"):
+        load_config(cli_overrides={"diarization.speaker_count": invalid_val})
+
+
+def test_speaker_count_coercion_rejects_non_numeric_string():
+    with pytest.raises(ValueError, match="integer or auto"):
+        load_config(cli_overrides={"diarization.speaker_count": "not_a_number"})

@@ -233,12 +233,19 @@ def _run_speaker(
     speaker_owner: Any,
     normalized: Path,
     profile_enabled: bool,
+    speaker_count: int | None = None,
 ) -> tuple[tuple[SpeakerSegment, ...], dict[str, object]]:
     profiled = getattr(speaker_owner, "diarize_with_resource_metrics", None)
     if profile_enabled and callable(profiled):
-        segments, metrics = profiled(normalized)
+        try:
+            segments, metrics = profiled(normalized, speaker_count=speaker_count)
+        except TypeError:
+            segments, metrics = profiled(normalized)
         return tuple(segments), dict(metrics)
-    return tuple(speaker_owner.diarize(normalized)), {}
+    try:
+        return tuple(speaker_owner.diarize(normalized, speaker_count=speaker_count)), {}
+    except TypeError:
+        return tuple(speaker_owner.diarize(normalized)), {}
 
 
 def run_normal_branches(
@@ -248,6 +255,7 @@ def run_normal_branches(
     profile_enabled: bool = False,
     nemotron_future: Any = None,
     vad_prefetch_future: Any = None,
+    speaker_count: int | None = None,
 ) -> NormalBranchResult:
     """Run diarization first, then transcribe each speaker segment as a VAD segment."""
 
@@ -271,6 +279,7 @@ def run_normal_branches(
         speaker_owner,
         Path(normalized),
         profile_enabled,
+        speaker_count,
     )
     if speaker_metrics:
         branch_metrics["diarization"]["memory"] = speaker_metrics
@@ -957,6 +966,7 @@ class ServiceJobRunner:
         overlap_enabled: bool,
         profile_enabled: bool,
         aed_budget_fraction: float = 1.0,
+        speaker_count: int | None = None,
     ) -> tuple[NormalBranchResult, tuple[Any, ...], CropPlan]:
         speaker_owner = self.hot_host.speaker_owner
         asr_owner = self.hot_host.asr_owner
@@ -964,7 +974,10 @@ class ServiceJobRunner:
 
         speaker_started = perf_counter()
         segments, speaker_metrics = _run_speaker(
-            speaker_owner, Path(normalized), profile_enabled
+            speaker_owner,
+            Path(normalized),
+            profile_enabled,
+            speaker_count=speaker_count,
         )
         branch_metrics["diarization"] = {
             "seconds": perf_counter() - speaker_started,
@@ -1282,6 +1295,9 @@ class ServiceJobRunner:
                         vad_prefetch_executor,
                     )
 
+            effective_speaker_count = (
+                request.speaker_count or self.config.diarization.speaker_count
+            )
             with diagnostics.stage("normal_model_branches"):
                 if self.config.diarization.backend == "nemotron3":
                     branches, direct_attributed, crop_plan = (
@@ -1292,6 +1308,7 @@ class ServiceJobRunner:
                             request.overlap_enabled,
                             diagnostics_level in {"resources", "deep"},
                             aed_budget_fraction=float(request.aed_budget_fraction),
+                            speaker_count=effective_speaker_count,
                         )
                     )
                 else:
@@ -1303,6 +1320,7 @@ class ServiceJobRunner:
                         in {"resources", "deep"},
                         nemotron_future=nemotron_future,
                         vad_prefetch_future=vad_prefetch_future,
+                        speaker_count=effective_speaker_count,
                     )
             for branch_name, branch in branches.branch_metrics.items():
                 seconds = branch.get("seconds")

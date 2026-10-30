@@ -435,3 +435,68 @@ def test_cli_flags_llm_and_nemotron_interruption(tmp_path: Path):
     assert req_qwen.llm_provider == "dashscope"
     assert req_qwen.llm_base_url == "https://dashscope.aliyuncs.com/compatible-mode/v1"
     assert req_qwen.llm_api_key == "test-dashscope-key-abc"
+
+
+def test_cli_parses_speaker_count_integer(tmp_path):
+    config = load_config()
+    args = cli._parser().parse_args([
+        str(tmp_path / "input.wav"),
+        "--speaker-count",
+        "4",
+    ])
+    assert args.speaker_count == 4
+    req = cli._service_request(args, config)
+    assert req.speaker_count == 4
+
+
+def test_cli_parses_speaker_count_auto(tmp_path):
+    config = load_config()
+    args = cli._parser().parse_args([
+        str(tmp_path / "input.wav"),
+        "--speaker-count",
+        "auto",
+    ])
+    assert args.speaker_count == "auto"
+    req = cli._service_request(args, config)
+    assert req.speaker_count is None
+
+
+def test_cli_parses_speaker_count_default(tmp_path):
+    config = load_config()
+    args = cli._parser().parse_args([str(tmp_path / "input.wav")])
+    assert args.speaker_count is None
+    req = cli._service_request(args, config)
+    assert req.speaker_count is None
+
+
+@pytest.mark.parametrize("invalid_val", ["0", "11", "-1", "abc"])
+def test_cli_rejects_invalid_speaker_count(tmp_path, invalid_val):
+    with pytest.raises(SystemExit):
+        cli._parser().parse_args([
+            str(tmp_path / "input.wav"),
+            "--speaker-count",
+            invalid_val,
+        ])
+
+
+def test_service_request_validates_speaker_count_bounds(tmp_path):
+    config = load_config()
+    args_low = SimpleNamespace(
+        input_audio=tmp_path / "input.wav",
+        output_dir=tmp_path / "out",
+        overwrite=False,
+        keep_intermediate=False,
+        speaker_count=0,
+    )
+    with pytest.raises(ValueError, match="1..10"):
+        cli._service_request(args_low, config)
+
+    args_high = SimpleNamespace(
+        input_audio=tmp_path / "input.wav",
+        output_dir=tmp_path / "out",
+        overwrite=False,
+        keep_intermediate=False,
+        speaker_count=11,
+    )
+    with pytest.raises(ValueError, match="1..10"):
+        cli._service_request(args_high, config)

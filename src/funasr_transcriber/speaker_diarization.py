@@ -102,6 +102,8 @@ def merge_oversegmented_clusters(
     major_cluster_min_fraction: float = 0.10,
     major_cluster_merge_threshold: float = 0.88,
     min_major_items: int = 16,
+    target_speaker_count: int | None = None,
+    speaker_count: int | None = None,
 ) -> list[int]:
     """Merge over-split clusters whose similarity is high AND stable.
 
@@ -119,8 +121,13 @@ def merge_oversegmented_clusters(
     for index, label in enumerate(labels):
         members.setdefault(label, []).append(index)
     groups = {label: list(indexes) for label, indexes in members.items()}
+    if speaker_count is not None and target_speaker_count is None:
+        target_speaker_count = speaker_count
+
     total_items = max(1, len(labels))
     while len(groups) > 1:
+        if target_speaker_count is not None and len(groups) <= target_speaker_count:
+            break
         ids = list(groups)
         best_pair: tuple[int, int] | None = None
         best_value = -1.0
@@ -449,7 +456,11 @@ class SpeakerDiarizer:
                 embeddings.append(self.embedding_model(features).cpu())
         return self.torch.cat(embeddings, dim=0).numpy()
 
-    def diarize(self, wav_path: Path) -> tuple[SpeakerSegment, ...]:
+    def diarize(
+        self,
+        wav_path: Path,
+        speaker_count: int | None = None,
+    ) -> tuple[SpeakerSegment, ...]:
         try:
             wav = self._load_audio(wav_path)
             vad_segments = self._vad(wav)
@@ -460,11 +471,16 @@ class SpeakerDiarizer:
             ]
             if not chunks:
                 return ()
+            effective_speaker_count = (
+                speaker_count
+                if speaker_count is not None
+                else self.config.diarization.speaker_count
+            )
             embeddings = self._extract_embeddings(chunks, wav)
             labels = seeded_cluster(
                 self.cluster,
                 embeddings,
-                self.config.diarization.speaker_count,
+                effective_speaker_count,
                 self.config.general.random_seed,
             )
             labels = merge_oversegmented_clusters(
@@ -475,6 +491,7 @@ class SpeakerDiarizer:
                 self.config.diarization.merge_relative_ratio,
                 major_cluster_min_fraction=self.config.diarization.major_cluster_min_fraction,
                 major_cluster_merge_threshold=self.config.diarization.major_cluster_merge_threshold,
+                target_speaker_count=effective_speaker_count,
             )
             labels = relabel_by_first_appearance(labels)
             raw_segments = [
@@ -586,12 +603,13 @@ class SpeakerDiarizer:
     def diarize_with_resource_metrics(
         self,
         wav_path: Path,
+        speaker_count: int | None = None,
     ) -> tuple[tuple[SpeakerSegment, ...], dict[str, int | None]]:
         """Run diarization and capture PyTorch memory only for opt-in profiling."""
 
         torch = self.torch
         if not torch.cuda.is_available():
-            return self.diarize(wav_path), {
+            return self.diarize(wav_path, speaker_count=speaker_count), {
                 "allocated_before_bytes": None,
                 "reserved_before_bytes": None,
                 "allocated_after_bytes": None,
@@ -603,7 +621,7 @@ class SpeakerDiarizer:
         before_allocated = int(torch.cuda.memory_allocated())
         before_reserved = int(torch.cuda.memory_reserved())
         torch.cuda.reset_peak_memory_stats()
-        segments = self.diarize(wav_path)
+        segments = self.diarize(wav_path, speaker_count=speaker_count)
         torch.cuda.synchronize()
         return segments, {
             "allocated_before_bytes": before_allocated,

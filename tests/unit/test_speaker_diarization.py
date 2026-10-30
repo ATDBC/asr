@@ -225,3 +225,91 @@ def test_adaptive_eigengaps_selects_expected_speaker_counts():
 def test_adaptive_eigengaps_handles_short_arrays():
     assert compute_adaptive_eigengaps([]) == [0.0]
     assert compute_adaptive_eigengaps([0.0]) == [0.0]
+
+
+def test_merge_preserves_clusters_when_target_speaker_count_specified():
+    # Setup identical to test_merge_absorbs_minor_oversegmented_cluster:
+    # Cluster 0 is major (30 items), cluster 1 is minor fragment (4 items).
+    # Centroid cosine is 0.82 >= 0.23, so without target_speaker_count it collapses to 1.
+    rng = np.random.RandomState(42)
+    c0 = np.tile([1.0, 0.0], (30, 1)) + rng.normal(0, 0.02, (30, 2))
+    c1 = np.tile([0.82, 0.57], (4, 1)) + rng.normal(0, 0.02, (4, 2))
+    embeddings = np.vstack([c0, c1]).astype("float32")
+    labels = np.array([0] * 30 + [1] * 4)
+
+    # Without target_speaker_count, collapses to 1:
+    merged_auto = merge_oversegmented_clusters(
+        embeddings,
+        labels,
+        threshold=0.23,
+        relative_ratio=0.55,
+        major_cluster_min_fraction=0.10,
+        major_cluster_merge_threshold=0.88,
+        min_major_items=16,
+    )
+    assert len(set(merged_auto)) == 1
+
+    # With target_speaker_count=2, clusters are guarded against collapsing below 2:
+    merged_fixed = merge_oversegmented_clusters(
+        embeddings,
+        labels,
+        threshold=0.23,
+        relative_ratio=0.55,
+        major_cluster_min_fraction=0.10,
+        major_cluster_merge_threshold=0.88,
+        min_major_items=16,
+        target_speaker_count=2,
+    )
+    assert len(set(merged_fixed)) == 2
+
+    # With speaker_count alias keyword argument:
+    merged_alias = merge_oversegmented_clusters(
+        embeddings,
+        labels,
+        threshold=0.23,
+        relative_ratio=0.55,
+        major_cluster_min_fraction=0.10,
+        major_cluster_merge_threshold=0.88,
+        min_major_items=16,
+        speaker_count=2,
+    )
+    assert len(set(merged_alias)) == 2
+
+
+def test_merge_preserves_four_clusters_when_target_speaker_count_is_four():
+    rng = np.random.RandomState(42)
+    c0 = np.tile([1.0, 0.0, 0.0, 0.0], (20, 1)) + rng.normal(0, 0.02, (20, 4))
+    c1 = np.tile([0.0, 1.0, 0.0, 0.0], (20, 1)) + rng.normal(0, 0.02, (20, 4))
+    c2 = np.tile([0.0, 0.0, 1.0, 0.0], (20, 1)) + rng.normal(0, 0.02, (20, 4))
+    c3 = np.tile([0.0, 0.0, 0.0, 1.0], (20, 1)) + rng.normal(0, 0.02, (20, 4))
+    embeddings = np.vstack([c0, c1, c2, c3]).astype("float32")
+    labels = np.array([0] * 20 + [1] * 20 + [2] * 20 + [3] * 20)
+
+    merged = merge_oversegmented_clusters(
+        embeddings,
+        labels,
+        threshold=0.23,
+        target_speaker_count=4,
+    )
+    assert len(set(merged)) == 4
+
+
+def test_merge_allows_merging_down_to_target_speaker_count():
+    # 5 clusters where clusters 0 and 4 are virtually identical
+    rng = np.random.RandomState(42)
+    c0 = np.tile([1.0, 0.0, 0.0, 0.0], (20, 1)) + rng.normal(0, 0.01, (20, 4))
+    c1 = np.tile([0.0, 1.0, 0.0, 0.0], (20, 1)) + rng.normal(0, 0.01, (20, 4))
+    c2 = np.tile([0.0, 0.0, 1.0, 0.0], (20, 1)) + rng.normal(0, 0.01, (20, 4))
+    c3 = np.tile([0.0, 0.0, 0.0, 1.0], (20, 1)) + rng.normal(0, 0.01, (20, 4))
+    c4 = np.tile([0.99, 0.01, 0.0, 0.0], (10, 1)) + rng.normal(0, 0.01, (10, 4))
+    embeddings = np.vstack([c0, c1, c2, c3, c4]).astype("float32")
+    labels = np.array([0] * 20 + [1] * 20 + [2] * 20 + [3] * 20 + [4] * 10)
+
+    # With target_speaker_count=4: clusters 0 and 4 merge, bringing total from 5 to 4, then stops
+    merged = merge_oversegmented_clusters(
+        embeddings,
+        labels,
+        threshold=0.23,
+        target_speaker_count=4,
+    )
+    assert len(set(merged)) == 4

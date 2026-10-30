@@ -158,6 +158,22 @@ def _service_request(args: argparse.Namespace, config) -> ServiceRequest:
         if getattr(args, "disable_nemotron_interruption", False)
         else config.nemotron.clause_reassembly
     )
+    raw_spk = getattr(args, "speaker_count", None)
+    speaker_count: int | None = None
+    if raw_spk is not None:
+        if isinstance(raw_spk, str) and raw_spk.strip().lower() in {"auto", "none", "null", ""}:
+            speaker_count = None
+        else:
+            try:
+                speaker_count = int(raw_spk)
+            except (TypeError, ValueError) as exc:
+                raise ValueError(
+                    f"speaker count must be an integer or 'auto', got {raw_spk!r}"
+                ) from exc
+            if not 1 <= speaker_count <= 10:
+                raise ValueError(
+                    f"speaker_count must stay within 1..10, got {speaker_count}"
+                )
     return ServiceRequest(
         identifier=uuid.uuid4().hex,
         action="submit",
@@ -169,6 +185,7 @@ def _service_request(args: argparse.Namespace, config) -> ServiceRequest:
         overlap_enabled=overlap_enabled,
         profile_resources=diagnostics_level in {"resources", "deep"},
         diagnostics_level=diagnostics_level,
+        speaker_count=speaker_count,
         llm_enabled=llm_enabled,
         nemotron_reassembly=nemotron_reassembly,
         llm_model=llm_model,
@@ -213,6 +230,23 @@ def require_physical_gpu_zero(device: str) -> None:
         )
 
 
+def _parse_speaker_count_arg(val: str) -> int | str:
+    cleaned = str(val).strip().lower()
+    if cleaned in {"auto", "none", "null", ""}:
+        return "auto"
+    try:
+        count = int(cleaned)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(
+            f"speaker count must be an integer or 'auto', got {val!r}"
+        ) from exc
+    if not 1 <= count <= 10:
+        raise argparse.ArgumentTypeError(
+            f"speaker count must stay within 1..10, got {count}"
+        )
+    return count
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="funasr-transcribe",
@@ -222,6 +256,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--device")
+    parser.add_argument(
+        "--speaker-count",
+        type=_parse_speaker_count_arg,
+        help="number of speakers (integer 1-10, or 'auto' for automatic estimation)",
+    )
     parser.add_argument("--keep-intermediate", action="store_true")
     parser.add_argument("--overwrite", action="store_true")
     overlap_group = parser.add_mutually_exclusive_group()

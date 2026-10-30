@@ -98,6 +98,9 @@ class ServiceRequest:
     llm_provider: str | None = None
     llm_base_url: str | None = None
     llm_api_key: str | None = None
+    enable_coverage_guard: bool | None = None
+    guard_min_interval_ms: int | None = None
+    enable_dynamic_spawning: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -130,6 +133,12 @@ class ServiceRequest:
             data["llm_base_url"] = self.llm_base_url
         if self.llm_api_key is not None:
             data["llm_api_key"] = self.llm_api_key
+        if self.enable_coverage_guard is not None:
+            data["enable_coverage_guard"] = self.enable_coverage_guard
+        if self.guard_min_interval_ms is not None:
+            data["guard_min_interval_ms"] = self.guard_min_interval_ms
+        if self.enable_dynamic_spawning is not None:
+            data["enable_dynamic_spawning"] = self.enable_dynamic_spawning
         return data
 
 
@@ -158,6 +167,27 @@ def _optional_bool(payload: Mapping[str, Any], key: str) -> bool:
     value = payload.get(key, False)
     if not isinstance(value, bool):
         raise ServiceProtocolError(f"{key} must be a boolean")
+    return value
+
+
+def _optional_bool_or_none(payload: Mapping[str, Any], key: str) -> bool | None:
+    if key not in payload or payload[key] is None:
+        return None
+    value = payload[key]
+    if not isinstance(value, bool):
+        raise ServiceProtocolError(f"{key} must be a boolean")
+    return value
+
+
+def _optional_int_or_none(payload: Mapping[str, Any], key: str, min_val: int = 1) -> int | None:
+    if key not in payload or payload[key] is None:
+        return None
+    try:
+        value = int(payload[key])
+    except (TypeError, ValueError) as exc:
+        raise ServiceProtocolError(f"{key} must be an integer") from exc
+    if value < min_val:
+        raise ServiceProtocolError(f"{key} must be at least {min_val}")
     return value
 
 
@@ -242,6 +272,9 @@ def parse_request(payload: Mapping[str, Any]) -> ServiceRequest:
         llm_provider=str(payload.get("llm_provider") or "").strip() or None,
         llm_base_url=str(payload.get("llm_base_url") or "").strip() or None,
         llm_api_key=str(payload.get("llm_api_key") or "").strip() or None,
+        enable_coverage_guard=_optional_bool_or_none(payload, "enable_coverage_guard"),
+        guard_min_interval_ms=_optional_int_or_none(payload, "guard_min_interval_ms", min_val=1),
+        enable_dynamic_spawning=_optional_bool_or_none(payload, "enable_dynamic_spawning"),
     )
 
 
@@ -409,6 +442,12 @@ class ServiceClient:
             payload["llm_base_url"] = request.llm_base_url
         if request.llm_api_key:
             payload["llm_api_key"] = request.llm_api_key
+        if request.enable_coverage_guard is not None:
+            payload["enable_coverage_guard"] = request.enable_coverage_guard
+        if request.guard_min_interval_ms is not None:
+            payload["guard_min_interval_ms"] = request.guard_min_interval_ms
+        if request.enable_dynamic_spawning is not None:
+            payload["enable_dynamic_spawning"] = request.enable_dynamic_spawning
         return payload
 
     def submit(self, request: ServiceRequest) -> dict[str, Any]:

@@ -256,6 +256,14 @@ def run_normal_branches(
     nemotron_future: Any = None,
     vad_prefetch_future: Any = None,
     speaker_count: int | None = None,
+    *,
+    enable_coverage_guard: bool = True,
+    guard_min_interval_ms: int = 1000,
+    min_base_retention_ratio: float = 0.50,
+    enable_dynamic_spawning: bool = True,
+    spawn_min_total_ms: int = 15000,
+    spawn_min_solo_ratio: float = 0.70,
+    spawn_max_concurrent_ratio: float = 0.25,
 ) -> NormalBranchResult:
     """Run diarization first, then transcribe each speaker segment as a VAD segment."""
 
@@ -289,7 +297,15 @@ def run_normal_branches(
         refine_start = perf_counter()
         nemotron_segments, nem_seconds = nemotron_future.result()
         refined_segments, refiner_stats = refine_segments_with_nemotron(
-            speaker_segments, nemotron_segments
+            speaker_segments,
+            nemotron_segments,
+            enable_dynamic_spawning=enable_dynamic_spawning,
+            spawn_min_total_ms=spawn_min_total_ms,
+            spawn_min_solo_ratio=spawn_min_solo_ratio,
+            spawn_max_concurrent_ratio=spawn_max_concurrent_ratio,
+            enable_coverage_guard=enable_coverage_guard,
+            guard_min_interval_ms=guard_min_interval_ms,
+            min_base_retention_ratio=min_base_retention_ratio,
         )
         speaker_segments = refined_segments
         branch_metrics["nemotron_refinement"] = {
@@ -1298,6 +1314,21 @@ class ServiceJobRunner:
             effective_speaker_count = (
                 request.speaker_count or self.config.diarization.speaker_count
             )
+            effective_coverage_guard = (
+                request.enable_coverage_guard
+                if request.enable_coverage_guard is not None
+                else self.config.nemotron.enable_coverage_guard
+            )
+            effective_guard_min_interval_ms = (
+                request.guard_min_interval_ms
+                if request.guard_min_interval_ms is not None
+                else self.config.nemotron.guard_min_interval_ms
+            )
+            effective_dynamic_spawning = (
+                request.enable_dynamic_spawning
+                if request.enable_dynamic_spawning is not None
+                else self.config.nemotron.enable_dynamic_spawning
+            )
             with diagnostics.stage("normal_model_branches"):
                 if self.config.diarization.backend == "nemotron3":
                     branches, direct_attributed, crop_plan = (
@@ -1321,6 +1352,13 @@ class ServiceJobRunner:
                         nemotron_future=nemotron_future,
                         vad_prefetch_future=vad_prefetch_future,
                         speaker_count=effective_speaker_count,
+                        enable_coverage_guard=effective_coverage_guard,
+                        guard_min_interval_ms=effective_guard_min_interval_ms,
+                        min_base_retention_ratio=self.config.nemotron.min_base_retention_ratio,
+                        enable_dynamic_spawning=effective_dynamic_spawning,
+                        spawn_min_total_ms=self.config.nemotron.spawn_min_total_ms,
+                        spawn_min_solo_ratio=self.config.nemotron.spawn_min_solo_ratio,
+                        spawn_max_concurrent_ratio=self.config.nemotron.spawn_max_concurrent_ratio,
                     )
             for branch_name, branch in branches.branch_metrics.items():
                 seconds = branch.get("seconds")
@@ -1459,6 +1497,11 @@ class ServiceJobRunner:
                             nemotron_segments,
                             min_interruption_ratio=self.config.nemotron.min_interruption_ratio,
                             min_clause_ms=self.config.nemotron.min_clause_ms,
+                            tokens=branches.asr_result.tokens,
+                            enable_dynamic_spawning=effective_dynamic_spawning,
+                            spawn_min_total_ms=self.config.nemotron.spawn_min_total_ms,
+                            spawn_min_solo_ratio=self.config.nemotron.spawn_min_solo_ratio,
+                            spawn_max_concurrent_ratio=self.config.nemotron.spawn_max_concurrent_ratio,
                         )
                         final_transcript = reassembly_result.transcript
                         diagnostics.runtime["nemotron_reassembly"] = {

@@ -78,7 +78,8 @@ def align_nemotron_to_base_speakers(
     spawn_min_total_ms: int = 15000,
     spawn_min_solo_ratio: float = 0.70,
     spawn_max_concurrent_ratio: float = 0.25,
-) -> tuple[dict[int, int], list[SpeakerSegment]]:
+    return_lineage: bool = False,
+) -> tuple[dict[int, int], list[SpeakerSegment]] | tuple[dict[int, int], list[SpeakerSegment], dict[str, Any]]:
     """Map Nemotron-3 speaker channels onto 3D-Speaker authoritative speaker space.
 
     3D-Speaker provides the baseline speaker clusters.
@@ -91,6 +92,13 @@ def align_nemotron_to_base_speakers(
     base_spks = sorted({s.speaker_id for s in base_segments})
     nem_spks = sorted({s.speaker_id for s in nemotron_segments})
     if not base_spks or not nem_spks:
+        if return_lineage:
+            return {}, [], {
+                "primary_channels": set(),
+                "spawned_channels": set(),
+                "projected_channels": set(),
+                "mapped_channel_ids": [],
+            }
         return {}, []
 
     cost_matrix = np.zeros((len(base_spks), len(nem_spks)), dtype=float)
@@ -106,12 +114,16 @@ def align_nemotron_to_base_speakers(
     m = len(nem_spks)
     mapping: dict[int, int] = {}
     assigned_cols: set[int] = set()
+    primary_channels: set[int] = set()
+    spawned_channels: set[int] = set()
+    projected_channels: set[int] = set()
 
     if k <= m:
         row_ind, col_ind = linear_sum_assignment(-cost_matrix)
         for r, c in zip(row_ind, col_ind):
             mapping[nem_spks[c]] = base_spks[r]
             assigned_cols.add(c)
+            primary_channels.add(nem_spks[c])
 
         unassigned_cols = [c for c in range(m) if c not in assigned_cols]
         unassigned_cols.sort(
@@ -161,6 +173,7 @@ def align_nemotron_to_base_speakers(
             if should_spawn:
                 mapping[channel_id] = next_spawned_id
                 assigned_cols.add(c)
+                spawned_channels.add(channel_id)
                 next_spawned_id += 1
             else:
                 if tot_ov >= min_overlap_ms:
@@ -168,21 +181,33 @@ def align_nemotron_to_base_speakers(
                     purity = float(col_ov[best_r]) / tot_ov if tot_ov > 0 else 0.0
                     if purity >= min_purity:
                         mapping[channel_id] = base_spks[best_r]
+                        projected_channels.add(channel_id)
     else:
         row_ind, col_ind = linear_sum_assignment(-cost_matrix)
         for r, c in zip(row_ind, col_ind):
             mapping[nem_spks[c]] = base_spks[r]
+            primary_channels.add(nem_spks[c])
 
+    valid_nem = [s for s in nemotron_segments if s.speaker_id in mapping]
+    sorted_nem = sorted(valid_nem, key=lambda s: (s.start_ms, s.end_ms))
     mapped_segments = [
         SpeakerSegment(
             speaker_id=mapping[s.speaker_id],
             start_ms=s.start_ms,
             end_ms=s.end_ms,
         )
-        for s in nemotron_segments
-        if s.speaker_id in mapping
+        for s in sorted_nem
     ]
-    mapped_segments.sort(key=lambda s: (s.start_ms, s.end_ms))
+    mapped_channel_ids = [s.speaker_id for s in sorted_nem]
+
+    if return_lineage:
+        lineage = {
+            "primary_channels": primary_channels,
+            "spawned_channels": spawned_channels,
+            "projected_channels": projected_channels,
+            "mapped_channel_ids": mapped_channel_ids,
+        }
+        return mapping, mapped_segments, lineage
     return mapping, mapped_segments
 
 
@@ -196,6 +221,9 @@ def refine_segments_with_nemotron(
     spawn_min_total_ms: int = 15000,
     spawn_min_solo_ratio: float = 0.70,
     spawn_max_concurrent_ratio: float = 0.25,
+    enable_coverage_guard: bool = True,
+    guard_min_interval_ms: int = 1000,
+    min_base_retention_ratio: float = 0.50,
 ) -> tuple[tuple[SpeakerSegment, ...], dict[str, int]]:
     """Refine 3D-Speaker coarse segments with high-resolution Nemotron multi-label activity.
 
@@ -203,28 +231,54 @@ def refine_segments_with_nemotron(
     Nemotron reveals Speaker 2 spoke with substantial non-overlapping speech),
     split the segment into acoustic intervals. If Nemotron also shows heavy
     overlap (> max_overlap_ratio), keep it unbroken to preserve primary sentence context.
+
+    Includes 4-rule speaker interval coverage guard:
+    a) Base Non-Host Interval Shield (preserves >= guard_min_interval_ms non-host segments).
+    b) Channel Lineage Validation (forbids projected excess channels from overwriting non-host base intervals).
+    c) Forward Takeover Suppression (preserves non-host base segment onset against host takeover).
+    d) Minimum Retention Floor (ensures >= min_base_retention_ratio retention of non-host base segments).
     """
     if not base_segments or not nemotron_segments:
         return tuple(base_segments), {"splits": 0, "inserted_count": 0}
 
-    mapping, aligned_nemotron = align_nemotron_to_base_speakers(
+    mapping, aligned_nemotron, lineage = align_nemotron_to_base_speakers(
         base_segments,
         nemotron_segments,
         enable_dynamic_spawning=enable_dynamic_spawning,
         spawn_min_total_ms=spawn_min_total_ms,
         spawn_min_solo_ratio=spawn_min_solo_ratio,
         spawn_max_concurrent_ratio=spawn_max_concurrent_ratio,
+        return_lineage=True,
     )
     if not aligned_nemotron:
         return tuple(base_segments), {"splits": 0, "inserted_count": 0}
+
+    mapped_channel_ids = lineage["mapped_channel_ids"]
+    projected_channels = lineage["projected_channels"]
+
+    # Determine host (primary) speaker by total duration in base_segments
+    speaker_durations: dict[int, int] = {}
+    for seg in base_segments:
+        speaker_durations[seg.speaker_id] = (
+            speaker_durations.get(seg.speaker_id, 0) + (seg.end_ms - seg.start_ms)
+        )
+    host_spk = max(speaker_durations, key=speaker_durations.get) if speaker_durations else 1
 
     refined: list[SpeakerSegment] = []
     splits = 0
     total_inserted = 0
 
     for s in base_segments:
+        s_dur = s.end_ms - s.start_ms
+        is_non_host = (s.speaker_id != host_spk)
+        is_protected_non_host = (
+            enable_coverage_guard
+            and is_non_host
+            and s_dur >= guard_min_interval_ms
+        )
+
         others = [
-            n for n in aligned_nemotron
+            (n, ch) for n, ch in zip(aligned_nemotron, mapped_channel_ids)
             if n.speaker_id != s.speaker_id
             and max(s.start_ms, n.start_ms) < min(s.end_ms, n.end_ms)
         ]
@@ -233,7 +287,17 @@ def refine_segments_with_nemotron(
             continue
 
         raw_inserted = []
-        for o in others:
+        for o, o_ch in others:
+            # Rule 1b: Channel Lineage Validation
+            # Forbid projected/excess channels mapped to host from overwriting non-host base intervals
+            if (
+                enable_coverage_guard
+                and is_non_host
+                and o.speaker_id == host_spk
+                and o_ch in projected_channels
+            ):
+                continue
+
             o_start = max(s.start_ms, o.start_ms)
             o_end = min(s.end_ms, o.end_ms)
             o_dur = o_end - o_start
@@ -263,6 +327,22 @@ def refine_segments_with_nemotron(
                 inserted.append((ins_spk, ins_start, ins_end))
                 last_ins_end = ins_end
 
+        # Rules 1a & 1d: Base Non-Host Interval Shield & Minimum Retention Floor
+        if is_protected_non_host and inserted:
+            host_absorbed_ms = sum(
+                ins_end - ins_start
+                for ins_spk, ins_start, ins_end in inserted
+                if ins_spk == host_spk
+            )
+            max_host_absorption = (1.0 - min_base_retention_ratio) * s_dur
+            if host_absorbed_ms > max_host_absorption:
+                # Reject host insertions that exceed the absorption budget
+                inserted = [
+                    (spk, start, end)
+                    for spk, start, end in inserted
+                    if spk != host_spk
+                ]
+
         if not inserted:
             refined.append(s)
             continue
@@ -283,7 +363,15 @@ def refine_segments_with_nemotron(
                     refined.append(SpeakerSegment(s.speaker_id, current_start, part1_end))
                     current_start = part1_end
             else:
-                ins_start = current_start
+                # Rule 1c: Forward Takeover Suppression
+                # When s_nem_before is empty and s is a non-host base segment,
+                # do not allow ins_start = current_start if ins_spk == host_spk
+                if enable_coverage_guard and is_non_host and ins_spk == host_spk:
+                    if ins_start > current_start + 100:
+                        refined.append(SpeakerSegment(s.speaker_id, current_start, ins_start))
+                        current_start = ins_start
+                else:
+                    ins_start = current_start
 
             s_nem_after = [
                 n for n in aligned_nemotron

@@ -346,3 +346,115 @@ def test_nemotron_config_dynamic_spawning_defaults_and_validation():
 
     with pytest.raises(ValueError, match="min_base_retention_ratio must stay within 0..1"):
         load_config(cli_overrides={"nemotron.min_base_retention_ratio": 1.2})
+
+
+def test_coverage_guard_protects_non_host_from_absorption_retention_floor():
+    """Verify Rule 1a & 1d: non-host base interval (>= 1000ms) is protected from host absorption."""
+    # Base segments: Spk 1 (host, 0-20000ms), Spk 2 (participant, 20000-24000ms, dur=4000ms >= 1000ms)
+    base = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(2, 20000, 24000),
+    )
+    # Nemotron Channel 1 attempts a huge insertion of 3000ms into Spk 2: [20500, 23500] (75% > 50%)
+    nem = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(1, 20500, 23500),
+        SpeakerSegment(2, 20000, 24000),
+    )
+    # With coverage guard enabled (default):
+    refined, stats = refine_segments_with_nemotron(
+        base, nem, enable_coverage_guard=True, min_base_retention_ratio=0.50
+    )
+    # Host insertion exceeds 50% absorption budget -> rejected! Spk 2 preserved unbroken
+    assert stats["splits"] == 0
+    assert len(refined) == 2
+    assert refined[1].speaker_id == 2
+    assert refined[1].start_ms == 20000
+    assert refined[1].end_ms == 24000
+
+
+def test_coverage_guard_channel_lineage_prevents_projected_channel_from_overwriting_non_host():
+    """Verify Rule 1b: projected/excess channels mapped to host cannot overwrite non-host base intervals."""
+    # Base: Spk 1 (host, 0-20000ms), Spk 2 (20000-25000ms)
+    base = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(2, 20000, 25000),
+    )
+    # Nemotron has:
+    # Channel 1: 0-20000ms (primary Hungarian match to Spk 1)
+    # Channel 2: 20000-25000ms (primary Hungarian match to Spk 2)
+    # Channel 3: 2000ms total activity (3000-4000ms in host, 21000-22000ms in Spk 2).
+    # Channel 3 fails spawning (2s < 15s) and projects to host Spk 1.
+    nem = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(2, 20000, 25000),
+        SpeakerSegment(3, 3000, 4000),
+        SpeakerSegment(3, 21000, 22000),
+    )
+    mapping, aligned, lineage = align_nemotron_to_base_speakers(base, nem, return_lineage=True)
+    assert 3 in lineage["projected_channels"]
+    assert mapping[3] == 1
+
+    refined, stats = refine_segments_with_nemotron(
+        base, nem, enable_coverage_guard=True
+    )
+    # Projected Channel 3 mapped to host cannot overwrite Spk 2!
+    assert stats["splits"] == 0
+    assert len(refined) == 2
+    assert refined[1].speaker_id == 2
+    assert refined[1].start_ms == 20000
+    assert refined[1].end_ms == 25000
+
+
+def test_coverage_guard_suppresses_forward_takeover_for_non_host_segments():
+    """Verify Rule 1c: forward takeover is suppressed for non-host base segments."""
+    # Base: Spk 1 (host, 0-20000ms), Spk 2 (non-host, 20000-25000ms, dur=5000ms)
+    base = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(2, 20000, 25000),
+    )
+    # Nemotron Channel 1 (host) has an independent insertion from 21000 to 22000ms (1000ms <= 2500ms budget)
+    # There is NO Nemotron activity for Spk 2 before 21000ms (s_nem_before is empty)
+    nem = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(1, 21000, 22000),
+        SpeakerSegment(2, 22000, 25000),
+    )
+    # With coverage guard: forward takeover is suppressed. Spk 2 keeps onset [20000, 21000]!
+    refined, stats = refine_segments_with_nemotron(
+        base, nem, enable_coverage_guard=True, min_base_retention_ratio=0.50
+    )
+    assert stats["splits"] == 1
+    # Check that onset 20000-21000 is preserved for Spk 2, followed by host 21000-22000, followed by Spk 2 22000-25000
+    assert [s.speaker_id for s in refined] == [1, 2, 1, 2]
+    assert refined[1].speaker_id == 2
+    assert refined[1].start_ms == 20000
+    assert refined[1].end_ms == 21000
+    assert refined[2].speaker_id == 1
+    assert refined[2].start_ms == 21000
+    assert refined[2].end_ms == 22000
+    assert refined[3].speaker_id == 2
+    assert refined[3].start_ms == 22000
+    assert refined[3].end_ms == 25000
+
+
+def test_coverage_guard_disabled_allows_legacy_forward_takeover():
+    """Verify that setting enable_coverage_guard=False reproduces legacy forward takeover."""
+    base = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(2, 20000, 25000),
+    )
+    nem = (
+        SpeakerSegment(1, 0, 20000),
+        SpeakerSegment(1, 21000, 22000),
+        SpeakerSegment(2, 22000, 25000),
+    )
+    # Without coverage guard: forward takeover snaps ins_start to current_start (20000)
+    refined, stats = refine_segments_with_nemotron(
+        base, nem, enable_coverage_guard=False
+    )
+    assert stats["splits"] == 1
+    # Host took over the onset!
+    assert refined[1].speaker_id == 1
+    assert refined[1].start_ms == 20000
+    assert refined[1].end_ms == 22000

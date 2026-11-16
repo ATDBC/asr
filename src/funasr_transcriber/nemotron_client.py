@@ -173,7 +173,22 @@ class NemotronWorkerClient:
             raise TranscriptionError(
                 "Nemotron returned more than eight speaker channels"
             )
-        return segments, dict(metrics)
+        cleaned_metrics = dict(metrics)
+        if "noisy_intervals_ms" in cleaned_metrics:
+            raw_noisy = cleaned_metrics["noisy_intervals_ms"]
+            if isinstance(raw_noisy, list):
+                cleaned_metrics["noisy_intervals_ms"] = [
+                    [int(iv[0]), int(iv[1])]
+                    for iv in raw_noisy
+                    if isinstance(iv, (list, tuple)) and len(iv) == 2
+                ]
+        if "channel_flip_timestamps_ms" in cleaned_metrics:
+            raw_flips = cleaned_metrics["channel_flip_timestamps_ms"]
+            if isinstance(raw_flips, list):
+                cleaned_metrics["channel_flip_timestamps_ms"] = [
+                    int(ts) for ts in raw_flips
+                ]
+        return segments, cleaned_metrics
 
     def diarize(self, path: Path) -> tuple[SpeakerSegment, ...]:
         segments, _ = self.diarize_with_resource_metrics(path)

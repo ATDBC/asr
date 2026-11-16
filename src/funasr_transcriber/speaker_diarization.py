@@ -566,6 +566,298 @@ class SpeakerDiarizer:
             for emb in all_embs
         ]
 
+    def _chunk_intervals_ms(
+        self,
+        intervals_ms: Sequence[tuple[int, int]],
+        wav: Any,
+        *,
+        min_interval_ms: int = 200,
+    ) -> list[tuple[float, float]]:
+        """Convert millisecond spans into bounded, non-silent sub-chunks in seconds."""
+        sample_rate = getattr(self, "sample_rate", 16000)
+        total_samples = int(wav.shape[-1])
+        total_duration_s = total_samples / sample_rate
+        min_samples = max(400, int(round(min_interval_ms * sample_rate / 1000)))
+        diarization_cfg = getattr(getattr(self, "config", None), "diarization", None)
+        chunk_seconds = float(getattr(diarization_cfg, "chunk_seconds", 1.5))
+        chunk_step_seconds = float(getattr(diarization_cfg, "chunk_step_seconds", 0.75))
+
+        chunks: list[tuple[float, float]] = []
+        for start_ms, end_ms in intervals_ms:
+            s = max(0.0, float(start_ms) / 1000.0)
+            e = min(total_duration_s, float(end_ms) / 1000.0)
+            s_idx = int(round(s * sample_rate))
+            e_idx = int(round(e * sample_rate))
+            if e_idx - s_idx < min_samples:
+                continue
+            seg = wav[0, s_idx:e_idx]
+            arr = seg.detach().cpu().numpy() if hasattr(seg, "detach") else np.asarray(seg)
+            rms = float(np.sqrt(np.mean(np.square(arr)))) if arr.size else 0.0
+            if rms < 1e-5:
+                continue
+
+            if e - s <= chunk_seconds:
+                sub_chunks = [(s, e)]
+            else:
+                sub_chunks = []
+                cur = s
+                while cur + chunk_seconds < e + chunk_step_seconds:
+                    sub_chunks.append((cur, min(cur + chunk_seconds, e)))
+                    cur += chunk_step_seconds
+            for cs, ce in sub_chunks:
+                if int(round(ce * sample_rate)) - int(round(cs * sample_rate)) >= 400:
+                    chunks.append((cs, ce))
+        return chunks
+
+    def _compute_centroids_from_wav(
+        self,
+        wav: Any,
+        segments: Sequence[SpeakerSegment],
+        *,
+        min_interval_ms: int = 200,
+    ) -> dict[int, np.ndarray]:
+        """Compute L2-normalized CAMPPlus centroids from an already-loaded waveform."""
+        output: dict[int, np.ndarray] = {}
+        for speaker in sorted({item.speaker_id for item in segments}):
+            all_intervals = [
+                (item.start_ms, item.end_ms)
+                for item in segments
+                if item.speaker_id == speaker
+            ]
+            if not all_intervals:
+                continue
+            solo_intervals = [
+                (s_ms, e_ms)
+                for s_ms, e_ms in all_intervals
+                if not any(
+                    other.speaker_id != speaker
+                    and other.start_ms < e_ms
+                    and other.end_ms > s_ms
+                    for other in segments
+                )
+            ]
+            chunks = (
+                self._chunk_intervals_ms(
+                    solo_intervals, wav, min_interval_ms=min_interval_ms
+                )
+                if solo_intervals
+                else []
+            )
+            if not chunks:
+                chunks = self._chunk_intervals_ms(
+                    all_intervals, wav, min_interval_ms=min_interval_ms
+                )
+            if not chunks:
+                continue
+            embeddings = _normalized_embeddings(
+                self._extract_embeddings(chunks, wav)
+            )
+            centroid = embeddings.mean(axis=0)
+            output[speaker] = centroid / (np.linalg.norm(centroid) + 1e-8)
+        return output
+
+    def score_intervals_against_centroids(
+        self,
+        wav_path: Path,
+        centroids: dict[int, np.ndarray],
+        intervals_ms: Sequence[tuple[int, int]],
+        *,
+        min_interval_ms: int = 200,
+        wav: Any = None,
+    ) -> dict[int, float] | None:
+        """Score acoustic intervals against speaker centroids using CAMPPlus cosine similarity."""
+        if not centroids or not intervals_ms:
+            return None
+        loaded_wav = self._load_audio(wav_path) if wav is None else wav
+        chunks = self._chunk_intervals_ms(
+            intervals_ms, loaded_wav, min_interval_ms=min_interval_ms
+        )
+        if not chunks:
+            return None
+        embeddings = _normalized_embeddings(
+            self._extract_embeddings(chunks, loaded_wav)
+        )
+        query = embeddings.mean(axis=0)
+        query = query / (np.linalg.norm(query) + 1e-8)
+        return {
+            int(spk): float(
+                np.dot(query, centroid / (np.linalg.norm(centroid) + 1e-8))
+            )
+            for spk, centroid in centroids.items()
+        }
+
+    def make_channel_embedding_scorer(
+        self,
+        wav_path: Path,
+        base_segments: Sequence[SpeakerSegment],
+        *,
+        min_interval_ms: int = 200,
+        wav: Any = None,
+    ) -> Callable[[int, Sequence[tuple[int, int]]], dict[int, float] | None]:
+        """Build a cached scorer mapping Nemotron solo intervals to base-speaker similarities."""
+        loaded_wav = self._load_audio(wav_path) if wav is None else wav
+        centroids = self._compute_centroids_from_wav(
+            loaded_wav, base_segments, min_interval_ms=min_interval_ms
+        )
+
+        def _score_channel(
+            _channel_id: int, intervals_ms: Sequence[tuple[int, int]]
+        ) -> dict[int, float] | None:
+            return self.score_intervals_against_centroids(
+                wav_path,
+                centroids,
+                intervals_ms,
+                min_interval_ms=min_interval_ms,
+                wav=loaded_wav,
+            )
+
+        return _score_channel
+
+    def make_clause_speaker_scorer(
+        self,
+        wav_path: Path,
+        segments: Sequence[SpeakerSegment],
+        *,
+        min_interval_ms: int = 200,
+        wav: Any = None,
+    ) -> Callable[[int, int], tuple[int, float] | None]:
+        """Build a cached clause scorer returning (best_speaker_id, similarity_margin)."""
+        loaded_wav = self._load_audio(wav_path) if wav is None else wav
+        centroids = self._compute_centroids_from_wav(
+            loaded_wav, segments, min_interval_ms=min_interval_ms
+        )
+
+        def _score_clause(start_ms: int, end_ms: int) -> tuple[int, float] | None:
+            sims = self.score_intervals_against_centroids(
+                wav_path,
+                centroids,
+                [(start_ms, end_ms)],
+                min_interval_ms=min_interval_ms,
+                wav=loaded_wav,
+            )
+            if not sims:
+                return None
+            ranked = sorted(sims.items(), key=lambda item: item[1], reverse=True)
+            best_spk, best_sim = ranked[0]
+            if len(ranked) == 1:
+                margin = max(0.0, float(best_sim))
+            else:
+                margin = max(0.0, float(best_sim - ranked[1][1]))
+            return (int(best_spk), margin)
+
+        return _score_clause
+
+    def make_span_embedding_extractor(
+        self,
+        wav_path: Path,
+        *,
+        min_interval_ms: int = 200,
+        wav: Any = None,
+    ) -> Callable[[int, int], np.ndarray | None]:
+        """Build a cached extractor returning 192-D L2-normalized CAMPPlus embeddings for spans."""
+        loaded_wav = self._load_audio(wav_path) if wav is None else wav
+        span_cache: dict[tuple[int, int], np.ndarray | None] = {}
+
+        def _embed_span(start_ms: int, end_ms: int) -> np.ndarray | None:
+            key = (int(start_ms), int(end_ms))
+            if key in span_cache:
+                return span_cache[key]
+            if key[1] - key[0] < min_interval_ms:
+                span_cache[key] = None
+                return None
+            chunks = self._chunk_intervals_ms(
+                [key],
+                loaded_wav,
+                min_interval_ms=min_interval_ms,
+            )
+            if not chunks:
+                span_cache[key] = None
+                return None
+            embeddings = _normalized_embeddings(
+                self._extract_embeddings(chunks, loaded_wav)
+            )
+            emb = embeddings.mean(axis=0)
+            norm = float(np.linalg.norm(emb))
+            if norm <= 1e-8:
+                span_cache[key] = None
+                return None
+            normalized = emb / norm
+            span_cache[key] = normalized
+            return normalized
+
+        return _embed_span
+
+    def make_span_pitch_extractor(
+        self,
+        wav_path: Path,
+        *,
+        min_interval_ms: int = 200,
+        wav: Any = None,
+    ) -> Callable[[int, int], float | None]:
+        """Build a cached extractor returning median voiced F0 (Hz) for spans."""
+        import librosa
+
+        loaded_wav = self._load_audio(wav_path) if wav is None else wav
+        if hasattr(loaded_wav, "detach"):
+            loaded_wav = loaded_wav.detach().cpu().numpy()
+        wav_np = np.asarray(loaded_wav, dtype=np.float32).reshape(-1)
+        pitch_cache: dict[tuple[int, int], float | None] = {}
+
+        def _extract_pitch(start_ms: int, end_ms: int) -> float | None:
+            key = (int(start_ms), int(end_ms))
+            if key in pitch_cache:
+                return pitch_cache[key]
+            if key[1] - key[0] < min_interval_ms:
+                pitch_cache[key] = None
+                return None
+            s_idx = max(0, key[0] * 16)
+            e_idx = max(s_idx, key[1] * 16)
+            seg = wav_np[s_idx:e_idx]
+            if len(seg) < 2048:
+                pitch_cache[key] = None
+                return None
+            f0 = librosa.yin(seg, fmin=80, fmax=400, sr=16000)
+            rms = librosa.feature.rms(y=seg)[0]
+            n_frames = min(len(f0), len(rms))
+            if n_frames == 0:
+                pitch_cache[key] = None
+                return None
+            f0_aligned = f0[:n_frames]
+            rms_aligned = rms[:n_frames]
+            voiced = f0_aligned[
+                (rms_aligned > np.percentile(rms_aligned, 40))
+                & (f0_aligned > 90.0)
+                & (f0_aligned < 350.0)
+            ]
+            result = float(np.median(voiced)) if len(voiced) >= 3 else None
+            pitch_cache[key] = result
+            return result
+
+        return _extract_pitch
+
+    def make_pair_change_scorer(
+        self,
+        wav_path: Path,
+        *,
+        min_interval_ms: int = 250,
+        wav: Any = None,
+    ) -> Callable[[int, int, int, int], float | None]:
+        """Build a cached scorer returning CAMPPlus cosine distance 1 - cos(e1, e2) between two spans."""
+        embed_span = self.make_span_embedding_extractor(
+            wav_path,
+            min_interval_ms=min_interval_ms,
+            wav=wav,
+        )
+
+        def _score_pair(s1: int, e1: int, s2: int, e2: int) -> float | None:
+            emb1 = embed_span(s1, e1)
+            emb2 = embed_span(s2, e2)
+            if emb1 is None or emb2 is None:
+                return None
+            return float(1.0 - np.dot(emb1, emb2))
+
+        return _score_pair
+
     def resource_inventory(self) -> dict[str, object]:
         """Describe inspectable 3D-Speaker modules without running inference."""
 

@@ -99,3 +99,27 @@ def test_qwen_client_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
 
     with pytest.raises(QwenTranscribeError, match="Missing Qwen API key"):
         QwenTranscriberClient(api_key="")
+
+
+def test_qwen_client_submit_task_prompt_corpus() -> None:
+    captured: list[dict[str, object]] = []
+
+    class _FakeResp:
+        status_code = 200
+        text = "{}"
+
+        def json(self) -> dict[str, object]:
+            return {"output": {"task_id": "task-123"}}
+
+    class _FakeHttpClient:
+        def post(self, url: str, *, headers: dict[str, str], json: dict[str, object], timeout: float) -> _FakeResp:
+            captured.append(json)
+            return _FakeResp()
+
+    client_with_prompt = QwenTranscriberClient(api_key="k", prompt="  这是医美/口腔机构的面诊录音  ")
+    assert client_with_prompt._submit_task(_FakeHttpClient(), "oss://x.wav") == "task-123"
+    assert captured[-1]["parameters"]["corpus"] == {"text": "这是医美/口腔机构的面诊录音"}
+
+    client_without_prompt = QwenTranscriberClient(api_key="k")
+    assert client_without_prompt._submit_task(_FakeHttpClient(), "oss://x.wav") == "task-123"
+    assert "corpus" not in captured[-1]["parameters"]

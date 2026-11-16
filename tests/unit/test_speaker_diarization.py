@@ -1,3 +1,5 @@
+from pathlib import Path
+
 import numpy as np
 import torch
 
@@ -225,3 +227,90 @@ def test_adaptive_eigengaps_selects_expected_speaker_counts():
 def test_adaptive_eigengaps_handles_short_arrays():
     assert compute_adaptive_eigengaps([]) == [0.0]
     assert compute_adaptive_eigengaps([0.0]) == [0.0]
+
+
+def test_make_span_embedding_extractor_and_pair_change_scorer():
+    diarizer = object.__new__(SpeakerDiarizer)
+    extract_calls = []
+
+    diarizer._load_audio = lambda wav_path: "dummy_wav"
+
+    def fake_chunk_intervals(intervals_ms, wav, min_interval_ms=200):
+        s, e = intervals_ms[0]
+        if e - s < min_interval_ms:
+            return []
+        return [(s / 1000.0, e / 1000.0)]
+
+    def fake_extract_embeddings(chunks, wav):
+        extract_calls.append(chunks)
+        s, _ = chunks[0]
+        if s < 2.0:
+            return np.array([[3.0, 4.0]], dtype="float32")
+        return np.array([[0.0, 5.0]], dtype="float32")
+
+    diarizer._chunk_intervals_ms = fake_chunk_intervals
+    diarizer._extract_embeddings = fake_extract_embeddings
+
+    extractor = diarizer.make_span_embedding_extractor(Path("dummy.wav"), min_interval_ms=200)
+    assert extractor(100, 250) is None
+    emb1 = extractor(500, 1500)
+    assert emb1 is not None
+    np.testing.assert_allclose(emb1, np.array([0.6, 0.8], dtype="float32"), atol=1e-6)
+    # Cached hit does not call _extract_embeddings again
+    emb1_cached = extractor(500, 1500)
+    assert emb1_cached is emb1
+    assert len(extract_calls) == 1
+
+    pair_scorer = diarizer.make_pair_change_scorer(Path("dummy.wav"), min_interval_ms=200, wav="dummy_wav")
+    dist = pair_scorer(500, 1500, 2500, 3500)
+    # cos([0.6, 0.8], [0.0, 1.0]) = 0.8 -> dist = 0.2
+    assert dist is not None
+    assert abs(dist - 0.2) < 1e-6
+    assert pair_scorer(100, 200, 2500, 3500) is None
+
+
+def test_make_span_pitch_extractor_extracts_and_caches_voiced_f0():
+    import torch
+
+    diarizer = object.__new__(SpeakerDiarizer)
+    sr = 16000
+    t_1s = np.arange(sr, dtype=np.float32) / sr
+    tone_200 = 0.3 * np.sin(2.0 * np.pi * 200.0 * t_1s)
+    silence = np.zeros(sr, dtype=np.float32)
+    tone_250 = 0.3 * np.sin(2.0 * np.pi * 250.0 * t_1s)
+    wav_1d = np.concatenate([tone_200, silence, tone_250, silence[:8000]])
+    wav_tensor = torch.from_numpy(wav_1d).unsqueeze(0)
+
+    load_calls = []
+
+    def fake_load_audio(_wav_path):
+        load_calls.append(1)
+        return wav_tensor
+
+    diarizer._load_audio = fake_load_audio
+
+    extractor = diarizer.make_span_pitch_extractor(Path("dummy.wav"), min_interval_ms=200)
+    assert len(load_calls) == 1
+
+    f0_200 = extractor(0, 1000)
+    assert f0_200 is not None
+    assert abs(f0_200 - 200.0) < 5.0
+    # Cached hit returns exact same float without error
+    assert extractor(0, 1000) == f0_200
+
+    # Silence returns None
+    assert extractor(1000, 2000) is None
+
+    # Higher voiced pitch
+    f0_250 = extractor(2000, 3000)
+    assert f0_250 is not None
+    assert abs(f0_250 - 250.0) < 5.0
+
+    # Short intervals below min_interval_ms or < 2048 samples return None
+    assert extractor(0, 150) is None
+    short_extractor = diarizer.make_span_pitch_extractor(
+        Path("dummy.wav"),
+        min_interval_ms=50,
+        wav=wav_1d,
+    )
+    assert short_extractor(0, 100) is None

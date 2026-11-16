@@ -187,6 +187,7 @@ class QwenTranscriberClient:
         base_url: str = DEFAULT_BASE_URL,
         model: str = DEFAULT_MODEL,
         timeout_seconds: int = 1500,
+        prompt: str | None = None,
     ) -> None:
         resolved_key = (
             api_key
@@ -203,6 +204,8 @@ class QwenTranscriberClient:
         self.base_url = base_url.rstrip("/")
         self.model = model
         self.timeout_seconds = timeout_seconds
+        cleaned_prompt = (prompt or "").strip()
+        self.prompt: str | None = cleaned_prompt or None
 
     def _headers(self) -> dict[str, str]:
         return {
@@ -250,21 +253,31 @@ class QwenTranscriberClient:
 
         return f"oss://{key}"
 
-    def _submit_task(self, client: httpx.Client, file_url: str) -> str:
+    def _submit_task(
+        self,
+        client: httpx.Client,
+        file_url: str,
+        *,
+        prompt: str | None = None,
+    ) -> str:
         url = f"{self.base_url}/services/audio/asr/transcription"
         headers = {
             **self._headers(),
             "X-DashScope-Async": "enable",
             "X-DashScope-OssResourceResolve": "enable",
         }
+        parameters: dict[str, Any] = {
+            "channel_id": [0],
+            "diarization_enabled": True,
+            "special_word_filter": json.dumps({"system_reserved_filter": False}),
+        }
+        effective_prompt = (self.prompt if prompt is None else prompt).strip() if (self.prompt if prompt is None else prompt) else ""
+        if effective_prompt:
+            parameters["corpus"] = {"text": effective_prompt}
         payload = {
             "model": self.model,
             "input": {"file_urls": [file_url]},
-            "parameters": {
-                "channel_id": [0],
-                "diarization_enabled": True,
-                "special_word_filter": json.dumps({"system_reserved_filter": False}),
-            },
+            "parameters": parameters,
         }
         resp = client.post(url, headers=headers, json=payload, timeout=30.0)
         if resp.status_code != 200:
@@ -315,7 +328,12 @@ class QwenTranscriberClient:
             raise QwenTranscribeError("Downloaded result is not a JSON object")
         return data
 
-    def transcribe(self, audio_path: Path) -> QwenTranscriptionResult:
+    def transcribe(
+        self,
+        audio_path: Path,
+        *,
+        prompt: str | None = None,
+    ) -> QwenTranscriptionResult:
         """Upload audio, submit task, poll until finished, and return structured result."""
         path = audio_path.resolve()
         if not path.is_file():
@@ -327,7 +345,7 @@ class QwenTranscriberClient:
                 LOGGER.info("Uploading audio %s to DashScope OSS...", prepared_path.name)
                 oss_url = self._upload_file(client, prepared_path)
                 LOGGER.info("Submitting ASR task for %s (%s)...", self.model, oss_url)
-                task_id = self._submit_task(client, oss_url)
+                task_id = self._submit_task(client, oss_url, prompt=prompt)
                 LOGGER.info("Task submitted: %s. Polling for results...", task_id)
                 result_url = self._poll_task(client, task_id)
                 LOGGER.info("Downloading result from %s...", result_url)
@@ -338,6 +356,8 @@ class QwenTranscriberClient:
         self,
         audio_path: Path,
         cache_path: Path | None = None,
+        *,
+        prompt: str | None = None,
     ) -> QwenTranscriptionResult:
         """Load from cache if file exists, otherwise transcribe and cache result."""
         if cache_path is not None and cache_path.is_file():
@@ -346,7 +366,7 @@ class QwenTranscriberClient:
                 data = json.load(f)
             return parse_qwen_transcription(data)
 
-        result = self.transcribe(audio_path)
+        result = self.transcribe(audio_path, prompt=prompt)
         if cache_path is not None:
             cache_path.parent.mkdir(parents=True, exist_ok=True)
             with cache_path.open("w", encoding="utf-8") as f:

@@ -110,3 +110,43 @@ def test_exchange_timeout_terminates_only_owned_child(tmp_path: Path):
 
     assert child.poll() is not None
     assert client.pid is None
+def test_diarize_with_resource_metrics_normalizes_signals_and_accepts_speaker_count(
+    tmp_path: Path,
+):
+    import subprocess
+    import sys
+    from funasr_transcriber.schemas import SpeakerSegment
+
+    code = (
+        "import json,sys; "
+        "line=sys.stdin.readline(); "
+        "req=json.loads(line); "
+        "print(json.dumps({'id':req['id'],'ok':True,"
+        "'segments':[{'speaker_id':1,'start_ms':0,'end_ms':1000}],"
+        "'metrics':{'gpu_peak_allocated_mib':42.5,"
+        "'noisy_intervals_ms':[[200.0,600.0],['bad']],"
+        "'channel_flip_timestamps_ms':[1500.0]}}), flush=True)"
+    )
+    child = subprocess.Popen(
+        [sys.executable, "-u", "-c", code],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    client = NemotronWorkerClient(
+        worker_python=tmp_path / "python",
+        model_dir=tmp_path / "models",
+        timeout_seconds=2,
+        stderr_log_path=tmp_path / "worker.log",
+    )
+    client._process = child
+    try:
+        segs, metrics = client.diarize_with_resource_metrics(
+            tmp_path / "norm.wav", speaker_count=2
+        )
+        assert segs == (SpeakerSegment(1, 0, 1000),)
+        assert metrics["gpu_peak_allocated_mib"] == 42.5
+        assert metrics["noisy_intervals_ms"] == [[200, 600]]
+        assert metrics["channel_flip_timestamps_ms"] == [1500]
+    finally:
+        client.close()

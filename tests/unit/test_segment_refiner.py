@@ -1,4 +1,6 @@
+import numpy as np
 import pytest
+import torch
 
 from funasr_transcriber.config import load_config
 from funasr_transcriber.schemas import SpeakerSegment
@@ -6,6 +8,7 @@ from funasr_transcriber.segment_refiner import (
     align_nemotron_to_base_speakers,
     refine_segments_with_nemotron,
 )
+from funasr_transcriber.speaker_diarization import SpeakerDiarizer
 
 
 def test_align_nemotron_to_base_speakers_matches_highest_overlap():
@@ -23,16 +26,10 @@ def test_align_nemotron_to_base_speakers_matches_highest_overlap():
 
 
 def test_refine_segments_splits_when_other_speaker_has_independent_speech():
-    # Base has Speaker 1 and Speaker 2
     base = (
         SpeakerSegment(1, 0, 10000),
         SpeakerSegment(2, 10000, 15000),
     )
-    # Nemotron shows:
-    # Spk 1: [0, 4500]
-    # Spk 2: [4000, 6000] (overlaps with 1 between 4000-4500 (500ms), but independent 4500-6000 (1500ms))
-    # Spk 1: [6200, 10000]
-    # Spk 2: [10000, 15000]
     nem = (
         SpeakerSegment(1, 0, 4500),
         SpeakerSegment(2, 4000, 6000),
@@ -42,7 +39,6 @@ def test_refine_segments_splits_when_other_speaker_has_independent_speech():
     refined, stats = refine_segments_with_nemotron(base, nem)
     assert stats["splits"] == 1
     assert stats["inserted_count"] == 1
-    # Check strictly monotonic non-overlapping cuts
     assert [s.speaker_id for s in refined] == [1, 2, 1, 2]
     assert refined[0].start_ms == 0
     assert refined[0].end_ms == 4000
@@ -56,7 +52,6 @@ def test_refine_segments_splits_when_other_speaker_has_independent_speech():
     assert refined[3].start_ms == 10000
     assert refined[3].end_ms == 15000
 
-    # Ensure zero overlaps
     for i in range(len(refined) - 1):
         assert refined[i+1].start_ms >= refined[i].end_ms
 
@@ -141,13 +136,9 @@ def test_refine_segments_keeps_forward_takeover_without_base_head_activity():
 
 
 def test_align_nemotron_spawns_candidate_speaker_for_long_solo_channel():
-    # 3D-Speaker base has only 1 speaker covering the entire recording [0, 40000]
     base = (
         SpeakerSegment(1, 0, 40000),
     )
-    # Nemotron isolates:
-    # Channel 1: Primary speaker, speaks [0, 10000] and [30000, 40000] (20s total)
-    # Channel 2: Dialogue partner (like Li Yifeng), speaks [10000, 30000] (20s total, 100% solo, 0% concurrency with Ch 1)
     nem = (
         SpeakerSegment(1, 0, 10000),
         SpeakerSegment(2, 10000, 30000),
@@ -163,11 +154,8 @@ def test_align_nemotron_spawns_candidate_speaker_for_long_solo_channel():
         spawn_max_concurrent_ratio=0.25,
     )
 
-    # Base speaker 1 is matched to Channel 1 (top overlap)
     assert mapping[1] == 1
-    # Channel 2 qualifies for dynamic candidate speaker spawning: max(base_spks) + 1 = 2
     assert mapping[2] == 2
-    # Check aligned segments reflect spawned candidate speaker
     ch2_segments = [s for s in aligned if s.speaker_id == 2]
     assert len(ch2_segments) == 1
     assert ch2_segments[0].start_ms == 10000
@@ -178,10 +166,6 @@ def test_align_nemotron_projects_or_discards_short_noise_channel():
     base = (
         SpeakerSegment(1, 0, 30000),
     )
-    # Nemotron:
-    # Channel 1: [0, 30000] (primary)
-    # Channel 2: [5000, 8000] (3.0s < 15.0s, short speech overlapping Base 1)
-    # Channel 3: [10000, 10300] (300ms < 500ms min_overlap_ms, spurious chatter)
     nem = (
         SpeakerSegment(1, 0, 30000),
         SpeakerSegment(2, 5000, 8000),
@@ -198,11 +182,8 @@ def test_align_nemotron_projects_or_discards_short_noise_channel():
     )
 
     assert mapping[1] == 1
-    # Channel 2 fails duration threshold (3s < 15s) -> does NOT spawn, projects to Base 1
     assert mapping[2] == 1
-    # Channel 3 fails min_overlap_ms (300ms < 500ms) -> discarded
     assert 3 not in mapping
-    # Total unique mapped speakers remains strictly 1 (no inflation)
     assert set(mapping.values()) == {1}
 
 
@@ -212,11 +193,10 @@ def test_align_nemotron_dynamic_spawning_disabled_falls_back_to_projection():
     )
     nem = (
         SpeakerSegment(1, 0, 10000),
-        SpeakerSegment(2, 10000, 30000),  # 20s solo speech
+        SpeakerSegment(2, 10000, 30000),
         SpeakerSegment(1, 30000, 40000),
     )
 
-    # When enable_dynamic_spawning is False, unassigned Channel 2 projects to dominant Base 1
     mapping, aligned = align_nemotron_to_base_speakers(
         base,
         nem,
@@ -232,8 +212,6 @@ def test_align_nemotron_rejects_spawning_when_concurrency_exceeds_threshold():
     base = (
         SpeakerSegment(1, 0, 30000),
     )
-    # Channel 1: [0, 30000]
-    # Channel 2: [0, 20000] (20s duration >= 15s, but 100% concurrent with Channel 1, solo ratio = 0.0)
     nem = (
         SpeakerSegment(1, 0, 30000),
         SpeakerSegment(2, 0, 20000),
@@ -249,7 +227,6 @@ def test_align_nemotron_rejects_spawning_when_concurrency_exceeds_threshold():
     )
 
     assert mapping[1] == 1
-    # High concurrency prevents spawning, Channel 2 projects to Base 1
     assert mapping[2] == 1
     assert set(mapping.values()) == {1}
 
@@ -259,11 +236,6 @@ def test_align_nemotron_spawns_multiple_candidate_speakers_incrementally():
         SpeakerSegment(1, 0, 60000),
         SpeakerSegment(2, 60000, 80000),
     )
-    # Nemotron:
-    # Channel 1: [0, 20000] (matches Base 1)
-    # Channel 2: [60000, 80000] (matches Base 2)
-    # Channel 3: [20500, 39500] (19.0s solo -> qualifies, spawns max(1,2)+1 = 3)
-    # Channel 4: [40500, 58500] (18.0s solo -> qualifies, spawns 4)
     nem = (
         SpeakerSegment(1, 0, 20000),
         SpeakerSegment(3, 20500, 39500),
@@ -350,22 +322,18 @@ def test_nemotron_config_dynamic_spawning_defaults_and_validation():
 
 def test_coverage_guard_protects_non_host_from_absorption_retention_floor():
     """Verify Rule 1a & 1d: non-host base interval (>= 1000ms) is protected from host absorption."""
-    # Base segments: Spk 1 (host, 0-20000ms), Spk 2 (participant, 20000-24000ms, dur=4000ms >= 1000ms)
     base = (
         SpeakerSegment(1, 0, 20000),
         SpeakerSegment(2, 20000, 24000),
     )
-    # Nemotron Channel 1 attempts a huge insertion of 3000ms into Spk 2: [20500, 23500] (75% > 50%)
     nem = (
         SpeakerSegment(1, 0, 20000),
         SpeakerSegment(1, 20500, 23500),
         SpeakerSegment(2, 20000, 24000),
     )
-    # With coverage guard enabled (default):
     refined, stats = refine_segments_with_nemotron(
         base, nem, enable_coverage_guard=True, min_base_retention_ratio=0.50
     )
-    # Host insertion exceeds 50% absorption budget -> rejected! Spk 2 preserved unbroken
     assert stats["splits"] == 0
     assert len(refined) == 2
     assert refined[1].speaker_id == 2
@@ -375,16 +343,10 @@ def test_coverage_guard_protects_non_host_from_absorption_retention_floor():
 
 def test_coverage_guard_channel_lineage_prevents_projected_channel_from_overwriting_non_host():
     """Verify Rule 1b: projected/excess channels mapped to host cannot overwrite non-host base intervals."""
-    # Base: Spk 1 (host, 0-20000ms), Spk 2 (20000-25000ms)
     base = (
         SpeakerSegment(1, 0, 20000),
         SpeakerSegment(2, 20000, 25000),
     )
-    # Nemotron has:
-    # Channel 1: 0-20000ms (primary Hungarian match to Spk 1)
-    # Channel 2: 20000-25000ms (primary Hungarian match to Spk 2)
-    # Channel 3: 2000ms total activity (3000-4000ms in host, 21000-22000ms in Spk 2).
-    # Channel 3 fails spawning (2s < 15s) and projects to host Spk 1.
     nem = (
         SpeakerSegment(1, 0, 20000),
         SpeakerSegment(2, 20000, 25000),
@@ -398,7 +360,6 @@ def test_coverage_guard_channel_lineage_prevents_projected_channel_from_overwrit
     refined, stats = refine_segments_with_nemotron(
         base, nem, enable_coverage_guard=True
     )
-    # Projected Channel 3 mapped to host cannot overwrite Spk 2!
     assert stats["splits"] == 0
     assert len(refined) == 2
     assert refined[1].speaker_id == 2
@@ -408,24 +369,19 @@ def test_coverage_guard_channel_lineage_prevents_projected_channel_from_overwrit
 
 def test_coverage_guard_suppresses_forward_takeover_for_non_host_segments():
     """Verify Rule 1c: forward takeover is suppressed for non-host base segments."""
-    # Base: Spk 1 (host, 0-20000ms), Spk 2 (non-host, 20000-25000ms, dur=5000ms)
     base = (
         SpeakerSegment(1, 0, 20000),
         SpeakerSegment(2, 20000, 25000),
     )
-    # Nemotron Channel 1 (host) has an independent insertion from 21000 to 22000ms (1000ms <= 2500ms budget)
-    # There is NO Nemotron activity for Spk 2 before 21000ms (s_nem_before is empty)
     nem = (
         SpeakerSegment(1, 0, 20000),
         SpeakerSegment(1, 21000, 22000),
         SpeakerSegment(2, 22000, 25000),
     )
-    # With coverage guard: forward takeover is suppressed. Spk 2 keeps onset [20000, 21000]!
     refined, stats = refine_segments_with_nemotron(
         base, nem, enable_coverage_guard=True, min_base_retention_ratio=0.50
     )
     assert stats["splits"] == 1
-    # Check that onset 20000-21000 is preserved for Spk 2, followed by host 21000-22000, followed by Spk 2 22000-25000
     assert [s.speaker_id for s in refined] == [1, 2, 1, 2]
     assert refined[1].speaker_id == 2
     assert refined[1].start_ms == 20000
@@ -449,12 +405,286 @@ def test_coverage_guard_disabled_allows_legacy_forward_takeover():
         SpeakerSegment(1, 21000, 22000),
         SpeakerSegment(2, 22000, 25000),
     )
-    # Without coverage guard: forward takeover snaps ins_start to current_start (20000)
     refined, stats = refine_segments_with_nemotron(
         base, nem, enable_coverage_guard=False
     )
     assert stats["splits"] == 1
-    # Host took over the onset!
     assert refined[1].speaker_id == 1
     assert refined[1].start_ms == 20000
     assert refined[1].end_ms == 22000
+
+
+def test_align_nemotron_excess_channel_uses_embedding_scorer_on_solo_intervals():
+    """Excess Nemotron channel overlapping spk=2 should map to spk=1 when acoustically matching spk=1."""
+    base = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 30000),
+    )
+    nem = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 20000),
+        SpeakerSegment(3, 19000, 25000),  # 19-20s overlaps ch2; 20-25s is solo
+        SpeakerSegment(2, 25000, 30000),
+    )
+
+    # Without scorer, overlap with base spk=2 maps channel 3 -> 2
+    default_mapping, _, default_lineage = align_nemotron_to_base_speakers(
+        base, nem, return_lineage=True
+    )
+    assert default_mapping[3] == 2
+    assert 3 in default_lineage["projected_channels"]
+
+    # With embedding scorer on solo intervals, channel 3 maps -> 1
+    observed_calls: list[tuple[int, list[tuple[int, int]]]] = []
+
+    def scorer(channel_id: int, solo_intervals):
+        observed_calls.append((channel_id, list(solo_intervals)))
+        return {1: 0.72, 2: 0.15}
+
+    mapping, _, lineage = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        channel_embedding_scorer=scorer,
+        return_lineage=True,
+    )
+    assert observed_calls == [(3, [(20000, 25000)])]
+    assert mapping == {1: 1, 2: 2, 3: 1}
+    assert 3 in lineage["embedding_matched_channels"]
+    assert 3 not in lineage["projected_channels"]
+
+
+def test_refine_segments_with_embedding_matched_excess_channel_splits_misattributed_base():
+    base = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 30000),
+    )
+    nem = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 20000),
+        SpeakerSegment(3, 20000, 25000),
+        SpeakerSegment(2, 25000, 30000),
+    )
+
+    refined, stats = refine_segments_with_nemotron(
+        base,
+        nem,
+        channel_embedding_scorer=lambda _ch, _ivs: {1: 0.68, 2: 0.12},
+    )
+    assert stats == {"splits": 1, "inserted_count": 1}
+    assert [(s.speaker_id, s.start_ms, s.end_ms) for s in refined] == [
+        (1, 0, 10000),
+        (2, 10000, 20000),
+        (1, 20000, 25000),
+        (2, 25000, 30000),
+    ]
+
+
+def test_align_nemotron_embedding_scorer_falls_back_on_low_score_or_ambiguous_margin():
+    base = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 60000),
+    )
+    # Long solo channel (20s): low similarity to both base speakers -> falls back to spawning spk=3
+    nem_long = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 40000),
+        SpeakerSegment(3, 40000, 60000),
+    )
+    mapping_spawn, _, lineage_spawn = align_nemotron_to_base_speakers(
+        base,
+        nem_long,
+        channel_embedding_scorer=lambda _ch, _ivs: {1: 0.12, 2: 0.04},
+        return_lineage=True,
+    )
+    assert mapping_spawn[3] == 3
+    assert 3 in lineage_spawn["spawned_channels"]
+
+    # Short channel (5s) with ambiguous margin -> falls back to overlap projection onto spk=2
+    nem_short = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 20000),
+        SpeakerSegment(3, 20000, 25000),
+    )
+    mapping_ambig, _, lineage_ambig = align_nemotron_to_base_speakers(
+        base,
+        nem_short,
+        channel_embedding_scorer=lambda _ch, _ivs: {1: 0.41, 2: 0.39},
+        return_lineage=True,
+    )
+    assert mapping_ambig[3] == 2
+    assert 3 in lineage_ambig["projected_channels"]
+
+    # Scorer returning None -> falls back to overlap projection
+    mapping_none, _, lineage_none = align_nemotron_to_base_speakers(
+        base,
+        nem_short,
+        channel_embedding_scorer=lambda _ch, _ivs: None,
+        return_lineage=True,
+    )
+    assert mapping_none[3] == 2
+    assert 3 in lineage_none["projected_channels"]
+
+
+def test_speaker_diarizer_centroid_scorers_with_stubbed_extractor(tmp_path):
+    diarizer = object.__new__(SpeakerDiarizer)
+    diarizer.sample_rate = 16000
+
+    # Non-silent synthetic waveform (30s @ 16kHz), except [26s, 28s] is digital silence
+    wav = torch.ones((1, 30 * 16000), dtype=torch.float32) * 0.05
+    wav[0, 26 * 16000 : 28 * 16000] = 0.0
+    diarizer._load_audio = lambda _p: wav
+
+    # Deterministic embedding per time region:
+    # [0, 10s] -> [1, 0, 0] (spk 1)
+    # [10, 20s] -> [0, 1, 0] (spk 2)
+    # [20, 25s] -> [0.95, 0.05, 0] (matches spk 1)
+    def fake_extract(chunks, _wav):
+        embs = []
+        for s_sec, e_sec in chunks:
+            mid = 0.5 * (s_sec + e_sec)
+            if mid < 10.0:
+                embs.append([1.0, 0.0, 0.0])
+            elif mid < 20.0:
+                embs.append([0.0, 1.0, 0.0])
+            else:
+                embs.append([0.95, 0.05, 0.0])
+        return np.asarray(embs, dtype="float32")
+
+    diarizer._extract_embeddings = fake_extract
+
+    dummy_wav = tmp_path / "norm.wav"
+    base_segments = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 20000),
+    )
+
+    ch_scorer = diarizer.make_channel_embedding_scorer(dummy_wav, base_segments)
+    sims = ch_scorer(3, [(20000, 25000)])
+    assert sims is not None
+    assert sims[1] > 0.99
+    assert sims[2] < 0.10
+
+    clause_scorer = diarizer.make_clause_speaker_scorer(dummy_wav, base_segments)
+    scored = clause_scorer(20000, 25000)
+    assert scored is not None
+    assert scored[0] == 1
+    assert scored[1] > 0.90
+
+    # Too short (< 200ms) or silent interval returns None
+    assert clause_scorer(20000, 20100) is None
+    assert clause_scorer(26000, 28000) is None
+
+
+def test_align_nemotron_single_base_speaker_skips_embedding_collapse_and_spawns():
+    """When 3D-Speaker collapses all audio into 1 base speaker, embedding matching must not fold excess Nemotron channels into spk=1."""
+    base = (SpeakerSegment(1, 0, 60000),)
+    nem = (
+        SpeakerSegment(3, 0, 22000),
+        SpeakerSegment(2, 22000, 42000),
+        SpeakerSegment(1, 42000, 60000),
+    )
+
+    scorer_called = []
+
+    def blended_scorer(channel_id: int, solo_intervals):
+        scorer_called.append(channel_id)
+        return {1: 0.72}
+
+    mapping, _, lineage = align_nemotron_to_base_speakers(
+        base,
+        nem,
+        enable_dynamic_spawning=True,
+        spawn_min_total_ms=15000,
+        spawn_min_solo_ratio=0.70,
+        spawn_max_concurrent_ratio=0.25,
+        channel_embedding_scorer=blended_scorer,
+        return_lineage=True,
+    )
+
+    assert scorer_called == []
+    assert mapping == {3: 1, 2: 2, 1: 3}
+    assert lineage["spawned_channels"] == {1, 2}
+    assert lineage["embedding_matched_channels"] == set()
+
+
+def test_refine_segments_preserves_uncovered_trailing_and_gap_intervals():
+    # Base covers [0, 5000] (spk 1), [8000, 12000] (spk 2), [72770, 82570] (spk 1)
+    # Nemotron has gap speech [5500, 7500] on primary ch 2->spk 2 and trailing [82610, 83610] on ch 1->spk 1
+    base = (
+        SpeakerSegment(1, 0, 5000),
+        SpeakerSegment(2, 8000, 12000),
+        SpeakerSegment(1, 72770, 82570),
+    )
+    nem = (
+        SpeakerSegment(1, 0, 5000),
+        SpeakerSegment(2, 5500, 7500),
+        SpeakerSegment(2, 8000, 12000),
+        SpeakerSegment(1, 72770, 82570),
+        SpeakerSegment(1, 82610, 83610),
+        SpeakerSegment(1, 84000, 84150),  # 150ms < 250ms -> ignored
+    )
+    refined, _stats = refine_segments_with_nemotron(base, nem)
+    assert (2, 5500, 7500) in [(s.speaker_id, s.start_ms, s.end_ms) for s in refined]
+    assert (1, 82610, 83610) in [(s.speaker_id, s.start_ms, s.end_ms) for s in refined]
+    assert all(s.start_ms < 84000 for s in refined)
+
+
+def test_refine_segments_preserves_partially_uncovered_tail_and_ignores_projected_uncovered():
+    base = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 20000),
+    )
+    nem = (
+        SpeakerSegment(1, 0, 10000),
+        SpeakerSegment(2, 10000, 21000),   # extends 1000ms past base end
+        SpeakerSegment(3, 22000, 23000),   # projected excess channel -> excluded
+    )
+    refined, _stats = refine_segments_with_nemotron(base, nem)
+    tuples = [(s.speaker_id, s.start_ms, s.end_ms) for s in refined]
+    assert (2, 20000, 21000) in tuples
+    assert all(s.end_ms <= 21000 for s in refined)
+
+
+def test_speaker_diarizer_pair_change_and_short_clause_scorers(tmp_path):
+    diarizer = object.__new__(SpeakerDiarizer)
+    diarizer.sample_rate = 16000
+
+    wav = torch.ones((1, 5 * 16000), dtype=torch.float32) * 0.05
+    wav[0, 3 * 16000 : 4 * 16000] = 0.0
+    diarizer._load_audio = lambda _p: wav
+
+    # [0, 1s) -> [1, 0, 0] (spk 1)
+    # [1s, 2s) -> [0, 1, 0] (spk 2)
+    def fake_extract(chunks, _wav):
+        embs = []
+        for s_sec, e_sec in chunks:
+            mid = 0.5 * (s_sec + e_sec)
+            if mid < 1.0:
+                embs.append([1.0, 0.0, 0.0])
+            else:
+                embs.append([0.0, 1.0, 0.0])
+        return np.asarray(embs, dtype="float32")
+
+    diarizer._extract_embeddings = fake_extract
+    dummy_wav = tmp_path / "norm.wav"
+    segments = (
+        SpeakerSegment(1, 0, 1000),
+        SpeakerSegment(2, 1000, 2000),
+    )
+
+    pair_scorer = diarizer.make_pair_change_scorer(dummy_wav)
+    # Exact 250ms spans including float-rounding case (320..570)
+    same_dist = pair_scorer(320, 570, 600, 900)
+    assert same_dist is not None and same_dist < 1e-5
+    diff_dist = pair_scorer(700, 1000, 1000, 1300)
+    assert diff_dist is not None and diff_dist > 0.99
+    # < 250ms or silent returns None
+    assert pair_scorer(0, 200, 300, 600) is None
+    assert pair_scorer(0, 300, 3000, 3500) is None
+
+    # Clause scorer handles 300ms short clauses (min_interval_ms=200)
+    clause_scorer = diarizer.make_clause_speaker_scorer(dummy_wav, segments)
+    c1 = clause_scorer(100, 400)
+    c2 = clause_scorer(1100, 1400)
+    assert c1 is not None and c1[0] == 1 and c1[1] > 0.9
+    assert c2 is not None and c2[0] == 2 and c2[1] > 0.9

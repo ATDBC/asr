@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+import inspect
+import json
 import logging
 import os
 from pathlib import Path
@@ -30,6 +32,7 @@ from .errors import (
     TranscriptionError,
 )
 from .exporters import export_transcript, publish_output_directory
+from .hybrid_aligner import align_asr_with_hybrid_diarization
 from .gpu import (
     build_gpu_stage_record,
     query_gpu,
@@ -227,6 +230,129 @@ class NormalBranchResult:
     speaker_segments: tuple[SpeakerSegment, ...]
     speaker_metrics: dict[str, object]
     branch_metrics: dict[str, dict[str, object]]
+    nemotron_segments: tuple[SpeakerSegment, ...] = ()
+    noisy_intervals_ms: tuple[tuple[int, int], ...] = ()
+    channel_flip_timestamps_ms: tuple[int, ...] = ()
+    nemotron_worker_seconds: float = 0.0
+    refine_stats: dict[str, int] | None = None
+
+
+def _diarize_with_nemotron_metrics(
+    client: object,
+    audio_path: Path,
+) -> tuple[tuple[SpeakerSegment, ...], dict[str, Any]]:
+    with_metrics = getattr(client, "diarize_with_resource_metrics", None)
+    if callable(with_metrics):
+        segments, metrics = with_metrics(audio_path)
+        return tuple(segments), dict(metrics)
+    return tuple(getattr(client, "diarize")(audio_path)), {}
+
+
+def _extract_nemotron_acoustic_signals(
+    metrics: dict[str, Any] | None,
+) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...]]:
+    if not isinstance(metrics, dict):
+        return (), ()
+    raw_noisy = metrics.get("noisy_intervals_ms")
+    noisy_intervals: list[tuple[int, int]] = []
+    if isinstance(raw_noisy, (list, tuple)):
+        for item in raw_noisy:
+            if isinstance(item, (list, tuple)) and len(item) == 2:
+                start_ms, end_ms = int(item[0]), int(item[1])
+                if end_ms > start_ms:
+                    noisy_intervals.append((start_ms, end_ms))
+    raw_flips = metrics.get("channel_flip_timestamps_ms")
+    flips: list[int] = []
+    if isinstance(raw_flips, (list, tuple)):
+        flips = [int(ts) for ts in raw_flips]
+    return tuple(noisy_intervals), tuple(flips)
+
+
+def _call_with_optional_kwargs(
+    fn: Callable[..., Any],
+    *args: Any,
+    **optional_kwargs: Any,
+) -> Any:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        params = {}
+    accepts_var_kw = any(
+        param.kind == inspect.Parameter.VAR_KEYWORD
+        for param in params.values()
+    )
+    filtered = {
+        key: value
+        for key, value in optional_kwargs.items()
+        if value is not None and (accepts_var_kw or key in params)
+    }
+    return fn(*args, **filtered)
+
+
+def _build_speaker_tracklet_callables(
+    speaker: object | None,
+    wav_path: Path,
+    speaker_segments: tuple[SpeakerSegment, ...],
+) -> dict[str, Any]:
+    if speaker is None:
+        return {}
+    load_audio = getattr(speaker, "_load_audio", None)
+    wav = load_audio(wav_path) if callable(load_audio) else None
+    callables: dict[str, Any] = {}
+    shared_embedder: Any = None
+    embed_maker = getattr(speaker, "make_span_embedding_extractor", None)
+    if callable(embed_maker):
+        shared_embedder = _call_with_optional_kwargs(
+            embed_maker, wav_path, wav=wav
+        )
+        callables["span_embedding_extractor"] = shared_embedder
+    clause_maker = getattr(speaker, "make_clause_speaker_scorer", None)
+    if callable(clause_maker):
+        callables["clause_speaker_scorer"] = _call_with_optional_kwargs(
+            clause_maker,
+            wav_path,
+            speaker_segments,
+            wav=wav,
+            span_embedding_extractor=shared_embedder,
+        )
+    pair_maker = getattr(speaker, "make_pair_change_scorer", None)
+    if callable(pair_maker):
+        callables["pair_change_scorer"] = _call_with_optional_kwargs(
+            pair_maker,
+            wav_path,
+            wav=wav,
+            span_embedding_extractor=shared_embedder,
+        )
+    pitch_maker = getattr(speaker, "make_span_pitch_extractor", None)
+    if callable(pitch_maker):
+        callables["span_pitch_extractor"] = _call_with_optional_kwargs(
+            pitch_maker, wav_path, wav=wav
+        )
+    return callables
+
+
+def _write_scd_diagnostics(
+    diagnostics_dir: Path,
+    scd_report: dict[str, object],
+) -> None:
+    diagnostics_dir.mkdir(parents=True, exist_ok=True)
+    (diagnostics_dir / "scd_only.txt").write_text(
+        str(scd_report.get("formatted_txt", "")),
+        encoding="utf-8",
+    )
+    json_payload = {
+        key: value for key, value in scd_report.items() if key != "formatted_txt"
+    }
+    (diagnostics_dir / "scd_only.json").write_text(
+        json.dumps(
+            json_payload,
+            ensure_ascii=False,
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def _run_speaker(
@@ -264,6 +390,7 @@ def run_normal_branches(
     spawn_min_total_ms: int = 15000,
     spawn_min_solo_ratio: float = 0.70,
     spawn_max_concurrent_ratio: float = 0.25,
+    tracklet_reassembly: bool = True,
 ) -> NormalBranchResult:
     """Run diarization first, then transcribe each speaker segment as a VAD segment."""
 
@@ -292,25 +419,54 @@ def run_normal_branches(
     if speaker_metrics:
         branch_metrics["diarization"]["memory"] = speaker_metrics
 
+    nemotron_segments: tuple[SpeakerSegment, ...] = ()
+    noisy_intervals_ms: tuple[tuple[int, int], ...] = ()
+    channel_flip_timestamps_ms: tuple[int, ...] = ()
+    nem_seconds = 0.0
+    refine_stats: dict[str, int] | None = None
     if nemotron_future is not None:
         from .segment_refiner import refine_segments_with_nemotron
+
         refine_start = perf_counter()
-        nemotron_segments, nem_seconds = nemotron_future.result()
-        refined_segments, refiner_stats = refine_segments_with_nemotron(
-            speaker_segments,
-            nemotron_segments,
-            enable_dynamic_spawning=enable_dynamic_spawning,
-            spawn_min_total_ms=spawn_min_total_ms,
-            spawn_min_solo_ratio=spawn_min_solo_ratio,
-            spawn_max_concurrent_ratio=spawn_max_concurrent_ratio,
-            enable_coverage_guard=enable_coverage_guard,
-            guard_min_interval_ms=guard_min_interval_ms,
-            min_base_retention_ratio=min_base_retention_ratio,
+        nem_res = nemotron_future.result()
+        if len(nem_res) == 3:
+            nemotron_segments, nem_seconds, nemotron_metrics = nem_res
+        else:
+            nemotron_segments, nem_seconds = nem_res
+            nemotron_metrics = {}
+        noisy_intervals_ms, channel_flip_timestamps_ms = (
+            _extract_nemotron_acoustic_signals(nemotron_metrics)
         )
+        channel_embedding_scorer = None
+        if tracklet_reassembly:
+            channel_maker = getattr(
+                speaker_owner, "make_channel_embedding_scorer", None
+            )
+            if callable(channel_maker):
+                channel_embedding_scorer = channel_maker(
+                    Path(normalized), speaker_segments
+                )
+        try:
+            refined_segments, refiner_stats = refine_segments_with_nemotron(
+                speaker_segments,
+                nemotron_segments,
+                enable_dynamic_spawning=enable_dynamic_spawning,
+                spawn_min_total_ms=spawn_min_total_ms,
+                spawn_min_solo_ratio=spawn_min_solo_ratio,
+                spawn_max_concurrent_ratio=spawn_max_concurrent_ratio,
+                enable_coverage_guard=enable_coverage_guard,
+                guard_min_interval_ms=guard_min_interval_ms,
+                min_base_retention_ratio=min_base_retention_ratio,
+                channel_embedding_scorer=channel_embedding_scorer,
+            )
+        finally:
+            channel_embedding_scorer = None
         speaker_segments = refined_segments
+        refine_stats = dict(refiner_stats)
         branch_metrics["nemotron_refinement"] = {
             "refine_seconds": perf_counter() - refine_start,
             "nemotron_worker_seconds": nem_seconds,
+            "tracklet_reassembly": tracklet_reassembly,
             "splits": refiner_stats.get("splits", 0),
             "inserted_count": refiner_stats.get("inserted_count", 0),
         }
@@ -347,6 +503,11 @@ def run_normal_branches(
         speaker_segments=speaker_segments,
         speaker_metrics=speaker_metrics,
         branch_metrics=branch_metrics,
+        nemotron_segments=nemotron_segments,
+        noisy_intervals_ms=noisy_intervals_ms,
+        channel_flip_timestamps_ms=channel_flip_timestamps_ms,
+        nemotron_worker_seconds=nem_seconds,
+        refine_stats=refine_stats,
     )
 
 
@@ -1290,13 +1451,17 @@ class ServiceJobRunner:
             ):
                 from concurrent.futures import ThreadPoolExecutor
 
-                def _run_async_nemotron() -> tuple[tuple[SpeakerSegment, ...], float]:
+                def _run_async_nemotron() -> (
+                    tuple[tuple[SpeakerSegment, ...], float, dict[str, Any]]
+                ):
                     w_start = perf_counter()
                     with self._nemotron_factory() as client:
                         self._active_nemotron_pid = getattr(client, "pid", None)
                         try:
-                            segs = client.diarize(normalized)
-                            return segs, perf_counter() - w_start
+                            segs, metrics = _diarize_with_nemotron_metrics(
+                                client, normalized
+                            )
+                            return segs, perf_counter() - w_start, metrics
                         finally:
                             self._active_nemotron_pid = None
 
@@ -1329,6 +1494,17 @@ class ServiceJobRunner:
                 if request.enable_dynamic_spawning is not None
                 else self.config.nemotron.enable_dynamic_spawning
             )
+            use_tracklet_reassembly = bool(
+                request.tracklet_reassembly
+                if request.tracklet_reassembly is not None
+                else self.config.nemotron.tracklet_reassembly
+            )
+            run_tracklet_pipeline = bool(
+                request.nemotron_reassembly
+                and self.config.diarization.backend != "nemotron3"
+                and use_tracklet_reassembly
+                and not request.overlap_enabled
+            )
             with diagnostics.stage("normal_model_branches"):
                 if self.config.diarization.backend == "nemotron3":
                     branches, direct_attributed, crop_plan = (
@@ -1359,6 +1535,7 @@ class ServiceJobRunner:
                         spawn_min_total_ms=self.config.nemotron.spawn_min_total_ms,
                         spawn_min_solo_ratio=self.config.nemotron.spawn_min_solo_ratio,
                         spawn_max_concurrent_ratio=self.config.nemotron.spawn_max_concurrent_ratio,
+                        tracklet_reassembly=use_tracklet_reassembly,
                     )
             for branch_name, branch in branches.branch_metrics.items():
                 seconds = branch.get("seconds")
@@ -1424,43 +1601,85 @@ class ServiceJobRunner:
             diagnostics.scheduler = compact_scheduler_summary(diagnostics.scheduler)
             if not branches.speaker_segments:
                 raise TranscriptionError("speaker diarization returned no segments")
-            if direct_attributed is None:
-                with diagnostics.stage("alignment"):
-                    attributed = attribute_by_segment(
-                        branches.asr_result.tokens,
+            scd_report: dict[str, object] | None = None
+            hybrid_result = None
+            if run_tracklet_pipeline:
+                with diagnostics.stage("tracklet_alignment"):
+                    tracklet_callables = _build_speaker_tracklet_callables(
+                        speaker_owner,
+                        normalized,
                         branches.speaker_segments,
                     )
-            else:
-                attributed = direct_attributed
-
-            enhancement = (
-                self._run_overlap_enhancement(
-                    normalized,
-                    attributed,
-                    branches.speaker_segments,
-                    job_dir,
+                    try:
+                        hybrid_result = align_asr_with_hybrid_diarization(
+                            branches.asr_result,
+                            branches.speaker_segments,
+                            raw_nemotron_segments=branches.nemotron_segments,
+                            noisy_intervals_ms=branches.noisy_intervals_ms,
+                            channel_flip_timestamps_ms=(
+                                branches.channel_flip_timestamps_ms
+                            ),
+                            turn_merge_gap_ms=int(
+                                round(
+                                    self.config.turns.merge_gap_seconds * 1000
+                                )
+                            ),
+                            language=self.config.general.language,
+                            **tracklet_callables,
+                        )
+                    finally:
+                        tracklet_callables.clear()
+                scd_report = hybrid_result.scd_report
+                result = pipeline.finish_with_transcript(
+                    branches.asr_result,
+                    hybrid_result.transcript,
                     diagnostics,
                 )
-                if request.overlap_enabled
-                and self.config.diarization.backend != "nemotron3"
-                else None
-            )
-            result = pipeline.finish(
-                branches.asr_result,
-                attributed,
-                branches.speaker_segments,
-                diagnostics,
-                overlap_enhancement=enhancement,
-            )
-            final_transcript = result.transcript
+                final_transcript = result.transcript
+            else:
+                if direct_attributed is None:
+                    with diagnostics.stage("alignment"):
+                        attributed = attribute_by_segment(
+                            branches.asr_result.tokens,
+                            branches.speaker_segments,
+                        )
+                else:
+                    attributed = direct_attributed
+
+                enhancement = (
+                    self._run_overlap_enhancement(
+                        normalized,
+                        attributed,
+                        branches.speaker_segments,
+                        job_dir,
+                        diagnostics,
+                    )
+                    if request.overlap_enabled
+                    and self.config.diarization.backend != "nemotron3"
+                    else None
+                )
+                result = pipeline.finish(
+                    branches.asr_result,
+                    attributed,
+                    branches.speaker_segments,
+                    diagnostics,
+                    overlap_enhancement=enhancement,
+                )
+                final_transcript = result.transcript
 
             if request.nemotron_reassembly:
                 with diagnostics.stage("nemotron_reassembly"):
                     refine_info = branches.branch_metrics.get("nemotron_refinement")
                     if refine_info is not None:
-                        diagnostics.runtime["nemotron_reassembly"] = {
+                        nem_diag: dict[str, Any] = {
                             "enabled": True,
                             "refinement_enabled": True,
+                            "tracklet_reassembly": bool(
+                                refine_info.get(
+                                    "tracklet_reassembly",
+                                    use_tracklet_reassembly,
+                                )
+                            ),
                             "splits": refine_info.get("splits", 0),
                             "inserted_count": refine_info.get("inserted_count", 0),
                             "worker_duration_seconds": round(
@@ -1470,13 +1689,29 @@ class ServiceJobRunner:
                                 refine_info.get("refine_seconds", 0.0), 3
                             ),
                         }
+                        if hybrid_result is not None:
+                            nem_diag.update(
+                                {
+                                    "scd_clauses": hybrid_result.clause_count,
+                                    "scd_switches": hybrid_result.switch_count,
+                                    "scd_turns": len(
+                                        hybrid_result.transcript.turns
+                                    ),
+                                    "tracklet_duration_seconds": round(
+                                        hybrid_result.duration_seconds, 3
+                                    ),
+                                }
+                            )
+                        diagnostics.runtime["nemotron_reassembly"] = nem_diag
                     else:
                         # Fallback for offline tests or when refinement was not in normal branches
                         nemotron_worker_seconds = 0.0
                         if nemotron_future is not None:
-                            nemotron_segments, nemotron_worker_seconds = (
-                                nemotron_future.result()
-                            )
+                            nem_res = nemotron_future.result()
+                            if len(nem_res) == 3:
+                                nemotron_segments, nemotron_worker_seconds, _ = nem_res
+                            else:
+                                nemotron_segments, nemotron_worker_seconds = nem_res
                         else:
                             w_start = perf_counter()
                             with self._nemotron_factory() as client:
@@ -1484,7 +1719,9 @@ class ServiceJobRunner:
                                     client, "pid", None
                                 )
                                 try:
-                                    nemotron_segments = client.diarize(normalized)
+                                    nemotron_segments, _ = _diarize_with_nemotron_metrics(
+                                        client, normalized
+                                    )
                                     nemotron_worker_seconds = (
                                         perf_counter() - w_start
                                     )
@@ -1506,6 +1743,7 @@ class ServiceJobRunner:
                         final_transcript = reassembly_result.transcript
                         diagnostics.runtime["nemotron_reassembly"] = {
                             "enabled": True,
+                            "tracklet_reassembly": False,
                             "worker_duration_seconds": round(
                                 nemotron_worker_seconds, 3
                             ),
@@ -1565,6 +1803,8 @@ class ServiceJobRunner:
                 diagnostics.scheduler.clear()
                 diagnostics.asr.clear()
                 diagnostics.gpu_stages.clear()
+            if scd_report is not None and diagnostics_level != "off":
+                _write_scd_diagnostics(staging_dir / "diagnostics", scd_report)
             output_started = perf_counter()
             export_transcript(
                 final_transcript,

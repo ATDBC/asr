@@ -53,6 +53,7 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "timeout_seconds": 1800,
         "activity_threshold": 0.5,
         "clause_reassembly": False,
+        "tracklet_reassembly": True,
         "min_interruption_ratio": 0.50,
         "min_clause_ms": 400,
         "enable_dynamic_spawning": True,
@@ -164,6 +165,7 @@ class NemotronConfig:
     timeout_seconds: int
     activity_threshold: float
     clause_reassembly: bool = False
+    tracklet_reassembly: bool = True
     min_interruption_ratio: float = 0.50
     min_clause_ms: int = 400
     enable_dynamic_spawning: bool = True
@@ -423,6 +425,9 @@ def _build(values: dict[str, dict[str, Any]]) -> AppConfig:
             timeout_seconds=int(values["nemotron"]["timeout_seconds"]),
             activity_threshold=float(values["nemotron"]["activity_threshold"]),
             clause_reassembly=bool(values["nemotron"].get("clause_reassembly", False)),
+            tracklet_reassembly=bool(
+                values["nemotron"].get("tracklet_reassembly", True)
+            ),
             min_interruption_ratio=float(
                 values["nemotron"].get("min_interruption_ratio", 0.50)
             ),

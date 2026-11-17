@@ -1446,3 +1446,396 @@ def test_service_job_with_nemotron_reassembly_and_llm(tmp_path: Path):
     assert "llm_correction" in payload["stage_seconds"]
     assert payload["runtime"]["llm_correction"]["model"] == "fake-deepseek"
     assert payload["runtime"]["llm_correction"]["patches_applied_count"] == 1
+
+
+def test_run_normal_branches_passes_channel_scorer_and_extracts_nemotron_signals(
+    tmp_path: Path,
+):
+    events: list[str] = []
+    vad_future: Future = Future()
+    vad_future.set_result(([[0, 1200]], 0.1))
+    nem_future: Future = Future()
+    nem_future.set_result((
+        (SpeakerSegment(1, 0, 550), SpeakerSegment(2, 600, 1150)),
+        0.25,
+        {
+            "noisy_intervals_ms": [[500, 650]],
+            "channel_flip_timestamps_ms": [580],
+        },
+    ))
+
+    class ScorerSpeaker:
+        def diarize(self, path, speaker_count=None):
+            events.append("speaker:diarize")
+            return (SpeakerSegment(1, 0, 1200),)
+
+        def make_channel_embedding_scorer(self, path, base_segments):
+            events.append("speaker:make_channel_scorer")
+            return lambda ch, intervals: {1: 0.9}
+
+    class OrderingAsr(RecordingAsr):
+        def transcribe(self, path, vad_segments_ms=None):
+            events.append("asr:transcribe")
+            return super().transcribe(path, vad_segments_ms)
+
+    result = run_normal_branches(
+        tmp_path / "normalized.wav",
+        OrderingAsr(),
+        ScorerSpeaker(),
+        nemotron_future=nem_future,
+        vad_prefetch_future=vad_future,
+        tracklet_reassembly=True,
+    )
+
+    assert events == [
+        "speaker:diarize",
+        "speaker:make_channel_scorer",
+        "asr:transcribe",
+    ]
+    assert result.noisy_intervals_ms == ((500, 650),)
+    assert result.channel_flip_timestamps_ms == (580,)
+    assert result.nemotron_worker_seconds == 0.25
+    assert len(result.nemotron_segments) == 2
+    assert result.refine_stats is not None
+    assert "vad_prefetch" in result.branch_metrics
+
+
+def test_job_runner_runs_v6_tracklet_pipeline_shares_embedder_and_exports_scd_and_deep(
+    tmp_path: Path,
+):
+    from funasr_transcriber.config import LLMConfig
+    from funasr_transcriber.llm_corrector import LLMCorrectionResult
+
+    source = tmp_path / "input.wav"
+    source.write_bytes(b"audio")
+    config = load_config(
+        cli_overrides={"paths.work_dir": str(tmp_path / "work")},
+    )
+    events: list[str] = []
+    shared_embedder_sentinel = lambda s, e: None
+    received_embedders: list[object] = []
+
+    class TrackletSpeaker:
+        def _load_audio(self, path):
+            events.append("speaker:load_audio")
+            return [0.0] * 16000
+
+        def diarize(self, path, speaker_count=None):
+            events.append("speaker:diarize")
+            return (SpeakerSegment(1, 0, 4000), SpeakerSegment(2, 4000, 5000))
+
+        def make_channel_embedding_scorer(self, path, base_segments):
+            events.append("speaker:make_channel_scorer")
+            return lambda ch, intervals: {1: 0.1, 2: 0.9}
+
+        def make_span_embedding_extractor(self, path, wav=None):
+            events.append("speaker:make_span_embed")
+            assert wav is not None
+            return shared_embedder_sentinel
+
+        def make_clause_speaker_scorer(
+            self, path, segments, wav=None, span_embedding_extractor=None
+        ):
+            events.append("speaker:make_clause_scorer")
+            assert wav is not None
+            received_embedders.append(("clause", span_embedding_extractor))
+            return lambda s, e: (1 if e <= 1600 else 2, 0.8)
+
+        def make_pair_change_scorer(
+            self, path, wav=None, span_embedding_extractor=None
+        ):
+            events.append("speaker:make_pair_scorer")
+            assert wav is not None
+            received_embedders.append(("pair", span_embedding_extractor))
+            return lambda s1, e1, s2, e2: 0.7
+
+        def make_span_pitch_extractor(self, path, wav=None):
+            events.append("speaker:make_span_pitch")
+            assert wav is not None
+            return lambda s, e: 180.0 if e <= 1600 else 120.0
+
+    class TrackletAsr(FakeAsr):
+        def __init__(self):
+            super().__init__(events)
+            self.last_response = {
+                "metrics": {
+                    "scheduler": {"algorithm": "weighted_duration", "batches": []},
+                    "parallel": {
+                        "aed_started_at_monotonic": 1.0,
+                        "aed_ended_at_monotonic": 2.0,
+                    },
+                }
+            }
+
+        def transcribe(self, path, vad_segments_ms=None):
+            events.append("asr:transcribe")
+            return AsrResult(
+                text="你好再见。",
+                tokens=(
+                    TimedToken("你好", 0, 1500, 0.9),
+                    TimedToken("再见。", 2000, 4500, 0.9),
+                ),
+                sentences=(RecognizedSentence("你好再见。", 0, 4500, 0.9),),
+                vad_segments_ms=((0, 4500),),
+                duration_ms=5000,
+            )
+
+    class HotHost:
+        started = True
+        asr_owner = TrackletAsr()
+        speaker_owner = TrackletSpeaker()
+        inventories = {"firered": {"modules": {}}, "speaker": {"embedding": {}}}
+
+    class FakeNemotron:
+        pid = 321
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def diarize_with_resource_metrics(self, path):
+            return (
+                (SpeakerSegment(1, 0, 1800), SpeakerSegment(2, 2000, 4900)),
+                {
+                    "device": "cuda:0",
+                    "noisy_intervals_ms": [[1500, 2100]],
+                    "channel_flip_timestamps_ms": [1750],
+                },
+            )
+
+    class FakeCorrector:
+        def correct(self, transcript, diagnostics=None):
+            events.append("llm:correct")
+            return LLMCorrectionResult(
+                transcript=transcript,
+                patches_applied=(),
+                patches_rejected=(),
+                entities_discovered=(),
+                model="deepseek-v4.1-flash",
+                duration_seconds=0.01,
+                warnings=(),
+                provider="deepseek",
+            )
+
+    class DeepSampler:
+        def start(self):
+            events.append("sampler:start")
+
+        def stop(self):
+            events.append("sampler:stop")
+            return {"sample_count": 2, "pid_observed": {"service": True}}
+
+        def trace_stage(self, started, ended, **kwargs):
+            assert (started, ended) == (1.0, 2.0)
+            return {"sample_count": 2, "samples": [], "summary": {}}
+
+    def normalize(src, dst, max_seconds):
+        dst.write_bytes(b"normalized")
+        return AudioInfo(Path(dst), 5000, 16_000, 1, "pcm_s16le")
+
+    output = tmp_path / "output"
+    runner = ServiceJobRunner(
+        config,
+        hot_host=HotHost(),
+        probe=lambda path, max_seconds: AudioInfo(
+            Path(path), 5000, 16_000, 1, "pcm_s16le"
+        ),
+        normalize=normalize,
+        nemotron_factory=lambda: FakeNemotron(),
+        llm_corrector_factory=lambda: FakeCorrector(),
+        sampler_factory=lambda *args, **kwargs: DeepSampler(),
+    )
+
+    runner.run(
+        ServiceRequest(
+            identifier="job-v6-tracklet",
+            action="submit",
+            input_audio=source.resolve(),
+            output_dir=output.resolve(),
+            config_fingerprint="fingerprint",
+            nemotron_reassembly=True,
+            llm_enabled=True,
+            diagnostics_level="deep",
+        )
+    )
+
+    assert events.index("speaker:make_channel_scorer") < events.index("asr:transcribe")
+    assert events.index("asr:transcribe") < events.index("speaker:make_clause_scorer")
+    assert events.index("speaker:make_span_pitch") < events.index("asr:cleanup")
+    assert events.index("asr:cleanup") < events.index("sampler:stop")
+    assert events.index("sampler:stop") < events.index("llm:correct")
+    assert received_embedders == [
+        ("clause", shared_embedder_sentinel),
+        ("pair", shared_embedder_sentinel),
+    ]
+
+    assert (output / "diagnostics" / "scd_only.txt").is_file()
+    assert (output / "diagnostics" / "scd_only.json").is_file()
+    assert (output / "diagnostics" / "scheduler.json").is_file()
+    assert (output / "diagnostics" / "batch-events.jsonl").is_file()
+    scd_json = json.loads(
+        (output / "diagnostics" / "scd_only.json").read_text(encoding="utf-8")
+    )
+    assert "formatted_txt" not in scd_json
+    assert scd_json["clause_count"] >= 1
+    assert not (output / "scd_only.txt").exists()
+
+    diag = json.loads((output / "diagnostics.json").read_text(encoding="utf-8"))
+    assert "tracklet_alignment" in diag["stage_seconds"]
+    assert diag["resource_profile"]["aed_memory_trace"]["sample_count"] == 2
+    nem_meta = diag["runtime"]["nemotron_reassembly"]
+    assert nem_meta["tracklet_reassembly"] is True
+    assert nem_meta["scd_clauses"] >= 1
+    assert nem_meta["scd_turns"] >= 1
+
+
+def test_job_runner_supports_tracklet_reassembly_false_legacy_fallback(
+    tmp_path: Path,
+):
+    source = tmp_path / "input.wav"
+    source.write_bytes(b"audio")
+    config = load_config(
+        cli_overrides={"paths.work_dir": str(tmp_path / "work")},
+    )
+    events: list[str] = []
+
+    class LegacySpeaker(FakeDiarizer):
+        def diarize(self, path, speaker_count=None):
+            events.append("speaker:diarize")
+            return (SpeakerSegment(1, 0, 4000), SpeakerSegment(2, 4000, 5000))
+
+        def make_channel_embedding_scorer(self, *args, **kwargs):
+            raise AssertionError("channel scorer must not run when disabled")
+
+        def make_clause_speaker_scorer(self, *args, **kwargs):
+            raise AssertionError("tracklet scorers must not run when disabled")
+
+    class LegacyAsr(FakeAsr):
+        def transcribe(self, path, vad_segments_ms=None):
+            events.append("asr:transcribe")
+            return AsrResult(
+                text="你好再见。",
+                tokens=(
+                    TimedToken("你好", 0, 1500, 0.9),
+                    TimedToken("再见。", 2000, 4500, 0.9),
+                ),
+                sentences=(RecognizedSentence("你好再见。", 0, 4500, 0.9),),
+                vad_segments_ms=((0, 4500),),
+                duration_ms=5000,
+            )
+
+    class HotHost:
+        started = True
+        asr_owner = LegacyAsr(events)
+        speaker_owner = LegacySpeaker(events)
+
+    class FakeNemotron:
+        pid = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def diarize_with_resource_metrics(self, path):
+            return (
+                (SpeakerSegment(1, 0, 1800), SpeakerSegment(2, 2000, 4900)),
+                {"device": "cuda:0"},
+            )
+
+    def normalize(src, dst, max_seconds):
+        dst.write_bytes(b"normalized")
+        return AudioInfo(Path(dst), 5000, 16_000, 1, "pcm_s16le")
+
+    output = tmp_path / "output"
+    runner = ServiceJobRunner(
+        config,
+        hot_host=HotHost(),
+        probe=lambda path, max_seconds: AudioInfo(
+            Path(path), 5000, 16_000, 1, "pcm_s16le"
+        ),
+        normalize=normalize,
+        nemotron_factory=lambda: FakeNemotron(),
+    )
+
+    runner.run(
+        ServiceRequest(
+            identifier="job-legacy-fallback",
+            action="submit",
+            input_audio=source.resolve(),
+            output_dir=output.resolve(),
+            config_fingerprint="fingerprint",
+            nemotron_reassembly=True,
+            tracklet_reassembly=False,
+            diagnostics_level="basic",
+        )
+    )
+
+    assert not (output / "diagnostics" / "scd_only.txt").exists()
+    diag = json.loads((output / "diagnostics.json").read_text(encoding="utf-8"))
+    assert "tracklet_alignment" not in diag["stage_seconds"]
+    assert diag["runtime"]["nemotron_reassembly"]["tracklet_reassembly"] is False
+
+
+def test_job_runner_omits_scd_diagnostics_when_diagnostics_level_off(
+    tmp_path: Path,
+):
+    source = tmp_path / "input.wav"
+    source.write_bytes(b"audio")
+    config = load_config(
+        cli_overrides={"paths.work_dir": str(tmp_path / "work")},
+    )
+    events: list[str] = []
+
+    class HotHost:
+        started = True
+        asr_owner = FakeAsr(events)
+        speaker_owner = FakeDiarizer(events)
+
+    class FakeNemotron:
+        pid = None
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return None
+
+        def diarize_with_resource_metrics(self, path):
+            return ((SpeakerSegment(1, 0, 600),), {"device": "cuda:0"})
+
+    def normalize(src, dst, max_seconds):
+        dst.write_bytes(b"normalized")
+        return AudioInfo(Path(dst), 600, 16_000, 1, "pcm_s16le")
+
+    output = tmp_path / "output"
+    runner = ServiceJobRunner(
+        config,
+        hot_host=HotHost(),
+        probe=lambda path, max_seconds: AudioInfo(
+            Path(path), 600, 16_000, 1, "pcm_s16le"
+        ),
+        normalize=normalize,
+        nemotron_factory=lambda: FakeNemotron(),
+    )
+
+    runner.run(
+        ServiceRequest(
+            identifier="job-diag-off",
+            action="submit",
+            input_audio=source.resolve(),
+            output_dir=output.resolve(),
+            config_fingerprint="fingerprint",
+            nemotron_reassembly=True,
+            diagnostics_level="off",
+        )
+    )
+
+    assert (output / "transcript.txt").is_file()
+    assert (output / "transcript.json").is_file()
+    assert (output / "diagnostics.json").is_file()
+    assert not (output / "diagnostics" / "scd_only.txt").exists()
+    assert not (output / "diagnostics" / "scd_only.json").exists()

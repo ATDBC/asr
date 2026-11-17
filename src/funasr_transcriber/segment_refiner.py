@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from .schemas import SpeakerSegment
+
+ChannelEmbeddingScorer = Callable[
+    [int, Sequence[tuple[int, int]]],
+    dict[int, float] | None,
+]
 
 
 def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
@@ -27,10 +31,40 @@ def _merge_intervals(intervals: Sequence[tuple[int, int]]) -> list[tuple[int, in
     return merged
 
 
+def _subtract_intervals(
+    intervals: Sequence[tuple[int, int]],
+    exclude: Sequence[tuple[int, int]],
+) -> list[tuple[int, int]]:
+    """Return sorted disjoint sub-intervals of `intervals` not covered by `exclude`."""
+    if not intervals:
+        return []
+    if not exclude:
+        return [(s, e) for s, e in intervals if e > s]
+    result: list[tuple[int, int]] = []
+    j = 0
+    n_ex = len(exclude)
+    for s, e in intervals:
+        cur = s
+        while j < n_ex and exclude[j][1] <= cur:
+            j += 1
+        k = j
+        while k < n_ex and exclude[k][0] < e:
+            ex_s, ex_e = exclude[k]
+            if ex_s > cur:
+                result.append((cur, ex_s))
+            cur = max(cur, ex_e)
+            if cur >= e:
+                break
+            k += 1
+        if cur < e:
+            result.append((cur, e))
+    return result
+
+
 def _compute_channel_profiles(
     nemotron_segments: Sequence[SpeakerSegment],
 ) -> dict[int, dict[str, Any]]:
-    """Compute per-channel intervals, total duration, and solo duration."""
+    """Compute per-channel intervals, solo intervals, total duration, and solo ratio."""
     channels = sorted({s.speaker_id for s in nemotron_segments})
     channel_intervals: dict[int, list[tuple[int, int]]] = {}
     for c in channels:
@@ -48,24 +82,51 @@ def _compute_channel_profiles(
             if other_c != c:
                 other_raw.extend(ivs)
         other_merged = _merge_intervals(other_raw)
-
-        concurrent_ms = 0
-        for cs, ce in c_ivs:
-            for os, oe in other_merged:
-                ov = min(ce, oe) - max(cs, os)
-                if ov > 0:
-                    concurrent_ms += ov
-
-        solo_ms = max(0, tot_ms - concurrent_ms)
+        solo_intervals = _subtract_intervals(c_ivs, other_merged)
+        solo_ms = sum(e - s for s, e in solo_intervals)
         solo_ratio = solo_ms / tot_ms if tot_ms > 0 else 0.0
 
         profiles[c] = {
             "intervals": c_ivs,
+            "solo_intervals": solo_intervals,
             "total_ms": tot_ms,
             "solo_ms": solo_ms,
             "solo_ratio": solo_ratio,
         }
     return profiles
+
+
+def _match_channel_by_embedding(
+    channel_id: int,
+    solo_intervals: Sequence[tuple[int, int]],
+    base_spks_set: set[int],
+    channel_embedding_scorer: ChannelEmbeddingScorer,
+    min_embedding_score: float,
+    min_embedding_margin: float,
+) -> int | None:
+    """Match an unassigned Nemotron channel to a base speaker using acoustic centroids."""
+    if not solo_intervals:
+        return None
+    raw_scores = channel_embedding_scorer(channel_id, solo_intervals)
+    if not raw_scores:
+        return None
+    ranked = sorted(
+        (
+            (int(spk), float(sim))
+            for spk, sim in raw_scores.items()
+            if int(spk) in base_spks_set
+        ),
+        key=lambda item: item[1],
+        reverse=True,
+    )
+    if len(ranked) < 2:
+        return None
+    best_spk, best_sim = ranked[0]
+    if best_sim < min_embedding_score:
+        return None
+    if (best_sim - ranked[1][1]) < min_embedding_margin:
+        return None
+    return best_spk
 
 
 def align_nemotron_to_base_speakers(
@@ -78,16 +139,20 @@ def align_nemotron_to_base_speakers(
     spawn_min_total_ms: int = 15000,
     spawn_min_solo_ratio: float = 0.70,
     spawn_max_concurrent_ratio: float = 0.25,
+    channel_embedding_scorer: ChannelEmbeddingScorer | None = None,
+    min_embedding_score: float = 0.23,
+    min_embedding_margin: float = 0.05,
     return_lineage: bool = False,
 ) -> tuple[dict[int, int], list[SpeakerSegment]] | tuple[dict[int, int], list[SpeakerSegment], dict[str, Any]]:
     """Map Nemotron-3 speaker channels onto 3D-Speaker authoritative speaker space.
 
     3D-Speaker provides the baseline speaker clusters.
     Primary Nemotron channels are matched via bipartite overlap (Hungarian matching).
-    Unassigned Nemotron channels are evaluated for dynamic candidate speaker spawning
-    when meeting duration and solo speech thresholds. Channels that do not qualify
-    fall back to dominant base speaker projection only if purity >= min_purity and
-    overlap >= min_overlap_ms, otherwise they are discarded.
+    Unassigned excess Nemotron channels are first checked against optional acoustic
+    speaker-centroid embeddings on their non-overlapping solo intervals; otherwise
+    they are evaluated for dynamic candidate speaker spawning when meeting duration
+    and solo speech thresholds, or fall back to dominant base speaker projection
+    only if purity >= min_purity and overlap >= min_overlap_ms.
     """
     base_spks = sorted({s.speaker_id for s in base_segments})
     nem_spks = sorted({s.speaker_id for s in nemotron_segments})
@@ -97,6 +162,7 @@ def align_nemotron_to_base_speakers(
                 "primary_channels": set(),
                 "spawned_channels": set(),
                 "projected_channels": set(),
+                "embedding_matched_channels": set(),
                 "mapped_channel_ids": [],
             }
         return {}, []
@@ -112,11 +178,13 @@ def align_nemotron_to_base_speakers(
     profiles = _compute_channel_profiles(nemotron_segments)
     k = len(base_spks)
     m = len(nem_spks)
+    base_spks_set = set(base_spks)
     mapping: dict[int, int] = {}
     assigned_cols: set[int] = set()
     primary_channels: set[int] = set()
     spawned_channels: set[int] = set()
     projected_channels: set[int] = set()
+    embedding_matched_channels: set[int] = set()
 
     if k <= m:
         row_ind, col_ind = linear_sum_assignment(-cost_matrix)
@@ -135,9 +203,25 @@ def align_nemotron_to_base_speakers(
 
         for c in unassigned_cols:
             channel_id = nem_spks[c]
+            prof = profiles.get(channel_id, {})
+
+            if len(base_spks) >= 2 and channel_embedding_scorer is not None:
+                matched_spk = _match_channel_by_embedding(
+                    channel_id,
+                    prof.get("solo_intervals", []),
+                    base_spks_set,
+                    channel_embedding_scorer,
+                    min_embedding_score,
+                    min_embedding_margin,
+                )
+                if matched_spk is not None:
+                    mapping[channel_id] = matched_spk
+                    assigned_cols.add(c)
+                    embedding_matched_channels.add(channel_id)
+                    continue
+
             col_ov = cost_matrix[:, c]
             tot_ov = float(np.sum(col_ov))
-            prof = profiles.get(channel_id, {})
             tot_ms = prof.get("total_ms", 0)
             solo_ratio = prof.get("solo_ratio", 0.0)
 
@@ -205,6 +289,7 @@ def align_nemotron_to_base_speakers(
             "primary_channels": primary_channels,
             "spawned_channels": spawned_channels,
             "projected_channels": projected_channels,
+            "embedding_matched_channels": embedding_matched_channels,
             "mapped_channel_ids": mapped_channel_ids,
         }
         return mapping, mapped_segments, lineage
@@ -224,6 +309,9 @@ def refine_segments_with_nemotron(
     enable_coverage_guard: bool = True,
     guard_min_interval_ms: int = 1000,
     min_base_retention_ratio: float = 0.50,
+    channel_embedding_scorer: ChannelEmbeddingScorer | None = None,
+    min_embedding_score: float = 0.23,
+    min_embedding_margin: float = 0.05,
 ) -> tuple[tuple[SpeakerSegment, ...], dict[str, int]]:
     """Refine 3D-Speaker coarse segments with high-resolution Nemotron multi-label activity.
 
@@ -241,13 +329,16 @@ def refine_segments_with_nemotron(
     if not base_segments or not nemotron_segments:
         return tuple(base_segments), {"splits": 0, "inserted_count": 0}
 
-    mapping, aligned_nemotron, lineage = align_nemotron_to_base_speakers(
+    _, aligned_nemotron, lineage = align_nemotron_to_base_speakers(
         base_segments,
         nemotron_segments,
         enable_dynamic_spawning=enable_dynamic_spawning,
         spawn_min_total_ms=spawn_min_total_ms,
         spawn_min_solo_ratio=spawn_min_solo_ratio,
         spawn_max_concurrent_ratio=spawn_max_concurrent_ratio,
+        channel_embedding_scorer=channel_embedding_scorer,
+        min_embedding_score=min_embedding_score,
+        min_embedding_margin=min_embedding_margin,
         return_lineage=True,
     )
     if not aligned_nemotron:
@@ -393,6 +484,44 @@ def refine_segments_with_nemotron(
 
         if s.end_ms > current_start + 100:
             refined.append(SpeakerSegment(s.speaker_id, current_start, s.end_ms))
+
+    authoritative_channels = (
+        set(lineage["primary_channels"])
+        | set(lineage["embedding_matched_channels"])
+        | set(lineage["spawned_channels"])
+    ) - set(projected_channels)
+    base_coverage = _merge_intervals([(s.start_ms, s.end_ms) for s in base_segments])
+    uncovered_by_spk: dict[int, list[tuple[int, int]]] = {}
+    for n, ch in zip(aligned_nemotron, mapped_channel_ids):
+        if ch not in authoritative_channels:
+            continue
+        for u_start, u_end in _subtract_intervals(
+            [(n.start_ms, n.end_ms)], base_coverage
+        ):
+            if u_end > u_start:
+                uncovered_by_spk.setdefault(n.speaker_id, []).append((u_start, u_end))
+
+    uncovered_candidates: list[tuple[int, int, int]] = []
+    for spk_id, ivs in uncovered_by_spk.items():
+        for u_start, u_end in _merge_intervals(ivs):
+            if u_end - u_start >= min_independent_ms:
+                uncovered_candidates.append((spk_id, u_start, u_end))
+
+    uncovered_candidates.sort(key=lambda item: (item[1], -(item[2] - item[1]), item[0]))
+    accepted_uncovered_ivs: list[tuple[int, int]] = []
+    for spk_id, u_start, u_end in uncovered_candidates:
+        u_dur = u_end - u_start
+        solo_parts = _subtract_intervals([(u_start, u_end)], accepted_uncovered_ivs)
+        solo_ms = sum(e - s for s, e in solo_parts)
+        overlap_ms = u_dur - solo_ms
+        ratio = overlap_ms / u_dur if u_dur > 0 else 0.0
+        if not accepted_uncovered_ivs or (
+            ratio <= max_overlap_ratio and solo_ms >= min_independent_ms
+        ):
+            refined.append(SpeakerSegment(spk_id, u_start, u_end))
+            accepted_uncovered_ivs = _merge_intervals(
+                accepted_uncovered_ivs + [(u_start, u_end)]
+            )
 
     refined.sort(key=lambda seg: (seg.start_ms, seg.end_ms))
 

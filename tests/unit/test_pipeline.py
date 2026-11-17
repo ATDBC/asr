@@ -190,3 +190,46 @@ def test_staged_pipeline_records_aed_metadata_without_lid(tmp_path: Path):
         ],
     }
     assert not any("language" in item.lower() or "lid" in item.lower() for item in diagnostics.warnings)
+
+
+def test_finish_with_transcript_records_metadata_warnings_and_speaker_count():
+    from funasr_transcriber.schemas import AlignmentConfidence, Transcript, Turn
+
+    config = load_config()
+    asr_result = AsrResult(
+        "你好。再见。",
+        (
+            TimedToken("你好。", 0, 900, 0.95),
+            TimedToken("再见。", 1000, 1900, 0.90),
+        ),
+        sentences=(
+            RecognizedSentence("你好。", 0, 900, 0.95),
+            RecognizedSentence("再见。", 1000, 1900, 0.90),
+        ),
+        vad_segments_ms=((0, 1900),),
+        duration_ms=2000,
+    )
+    transcript = Transcript(
+        language="zh",
+        speaker_count=2,
+        turns=(
+            Turn(1, 1, 0, 900, "你好。", "firered_hybrid", AlignmentConfidence.HIGH, False),
+            Turn(2, 2, 1000, 1900, "再见。", "firered_hybrid", AlignmentConfidence.HIGH, False),
+        ),
+        warnings=("preexisting", "hybrid note"),
+    )
+    pipeline = TranscriptionPipeline(config)
+    diagnostics = pipeline.new_diagnostics()
+    diagnostics.warn("preexisting")
+
+    result = pipeline.finish_with_transcript(
+        asr_result,
+        transcript,
+        diagnostics,
+    )
+
+    assert result.transcript.speaker_count == 2
+    assert result.transcript.warnings == ("preexisting", "hybrid note")
+    assert diagnostics.speaker_count == 2
+    assert diagnostics.asr["duration_ms"] == 2000
+    assert diagnostics.asr["vad_segments_ms"] == [[0, 1900]]

@@ -158,6 +158,12 @@ def _service_request(args: argparse.Namespace, config) -> ServiceRequest:
         if getattr(args, "disable_nemotron_interruption", False)
         else config.nemotron.clause_reassembly
     )
+    if getattr(args, "enable_tracklet_reassembly", False):
+        tracklet_reassembly: bool | None = True
+    elif getattr(args, "disable_tracklet_reassembly", False):
+        tracklet_reassembly = False
+    else:
+        tracklet_reassembly = None
     raw_spk = getattr(args, "speaker_count", None)
     speaker_count: int | None = None
     if raw_spk is not None:
@@ -188,6 +194,7 @@ def _service_request(args: argparse.Namespace, config) -> ServiceRequest:
         speaker_count=speaker_count,
         llm_enabled=llm_enabled,
         nemotron_reassembly=nemotron_reassembly,
+        tracklet_reassembly=tracklet_reassembly,
         llm_model=llm_model,
         llm_provider=llm_provider,
         llm_base_url=llm_base_url,
@@ -304,6 +311,17 @@ def _parser() -> argparse.ArgumentParser:
         "--disable-nemotron-interruption",
         action="store_true",
         help="disable Nemotron-3 pre-ASR hybrid segment refinement",
+    )
+    tracklet_group = parser.add_mutually_exclusive_group()
+    tracklet_group.add_argument(
+        "--enable-tracklet-reassembly",
+        action="store_true",
+        help="enable v6 Tracklet+F0 hybrid alignment when Nemotron interruption is active",
+    )
+    tracklet_group.add_argument(
+        "--disable-tracklet-reassembly",
+        action="store_true",
+        help="fall back to legacy pre-ASR/clause_reassembler alignment",
     )
     parser.add_argument("--profile-resources", action="store_true")
     parser.add_argument(

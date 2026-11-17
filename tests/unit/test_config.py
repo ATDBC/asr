@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 
 from funasr_transcriber.config import load_config
+from funasr_transcriber.service_protocol import config_fingerprint
 
 
 def test_environment_overrides_toml(monkeypatch, tmp_path: Path):
@@ -418,3 +419,14 @@ def test_config_validates_scale_ratio_damping():
 
     with pytest.raises(ValueError, match='scale_ratio_damping must stay within 0..1'):
         load_config(cli_overrides={'diarization.scale_ratio_damping': 1.5})
+
+
+def test_nemotron_tracklet_reassembly_defaults_true_and_can_disable(tmp_path: Path):
+    default_cfg = load_config()
+    assert default_cfg.nemotron.tracklet_reassembly is True
+
+    path = tmp_path / "legacy.toml"
+    path.write_text("[nemotron]\ntracklet_reassembly = false\n", encoding="utf-8")
+    legacy_cfg = load_config(path)
+    assert legacy_cfg.nemotron.tracklet_reassembly is False
+    assert config_fingerprint(default_cfg) != config_fingerprint(legacy_cfg)

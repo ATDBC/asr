@@ -161,6 +161,26 @@ class TranscriptionPipeline:
         diagnostics.speaker_count = transcript.speaker_count
         return PipelineResult(transcript, diagnostics, asr_result.text)
 
+    def finish_with_transcript(
+        self,
+        asr_result: AsrResult,
+        transcript: Transcript,
+        diagnostics: Diagnostics,
+    ) -> PipelineResult:
+        """Record ASR metadata and publish an already-assembled transcript."""
+        self._record_asr_metadata(diagnostics, asr_result)
+        final_transcript = Transcript(
+            language=transcript.language,
+            speaker_count=transcript.speaker_count,
+            turns=transcript.turns,
+            warnings=tuple(diagnostics.warnings)
+            + tuple(
+                w for w in transcript.warnings if w not in diagnostics.warnings
+            ),
+        )
+        diagnostics.speaker_count = final_transcript.speaker_count
+        return PipelineResult(final_transcript, diagnostics, asr_result.text)
+
     def run_normalized(self, path: Path) -> PipelineResult:
         if self.asr_engine is None or self.diarizer is None:
             raise TranscriptionError(

@@ -500,3 +500,36 @@ def test_service_request_validates_speaker_count_bounds(tmp_path):
     )
     with pytest.raises(ValueError, match="1..10"):
         cli._service_request(args_high, config)
+
+
+def test_cli_flags_tracklet_reassembly(tmp_path: Path):
+    config = load_config()
+
+    args_default = cli._parser().parse_args([str(tmp_path / "input.wav")])
+    req_default = cli._service_request(args_default, config)
+    assert req_default.tracklet_reassembly is None
+
+    args_enabled = cli._parser().parse_args([
+        str(tmp_path / "input.wav"),
+        "--enable-nemotron-interruption",
+        "--enable-tracklet-reassembly",
+    ])
+    req_enabled = cli._service_request(args_enabled, config)
+    assert req_enabled.nemotron_reassembly is True
+    assert req_enabled.tracklet_reassembly is True
+
+    args_disabled = cli._parser().parse_args([
+        str(tmp_path / "input.wav"),
+        "--enable-nemotron-interruption",
+        "--disable-tracklet-reassembly",
+    ])
+    req_disabled = cli._service_request(args_disabled, config)
+    assert req_disabled.nemotron_reassembly is True
+    assert req_disabled.tracklet_reassembly is False
+
+    with pytest.raises(SystemExit):
+        cli._parser().parse_args([
+            str(tmp_path / "input.wav"),
+            "--enable-tracklet-reassembly",
+            "--disable-tracklet-reassembly",
+        ])

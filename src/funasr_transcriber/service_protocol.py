@@ -101,6 +101,7 @@ class ServiceRequest:
     enable_coverage_guard: bool | None = None
     guard_min_interval_ms: int | None = None
     enable_dynamic_spawning: bool | None = None
+    tracklet_reassembly: bool | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -139,6 +140,8 @@ class ServiceRequest:
             data["guard_min_interval_ms"] = self.guard_min_interval_ms
         if self.enable_dynamic_spawning is not None:
             data["enable_dynamic_spawning"] = self.enable_dynamic_spawning
+        if self.tracklet_reassembly is not None:
+            data["tracklet_reassembly"] = self.tracklet_reassembly
         return data
 
 
@@ -275,6 +278,7 @@ def parse_request(payload: Mapping[str, Any]) -> ServiceRequest:
         enable_coverage_guard=_optional_bool_or_none(payload, "enable_coverage_guard"),
         guard_min_interval_ms=_optional_int_or_none(payload, "guard_min_interval_ms", min_val=1),
         enable_dynamic_spawning=_optional_bool_or_none(payload, "enable_dynamic_spawning"),
+        tracklet_reassembly=_optional_bool_or_none(payload, "tracklet_reassembly"),
     )
 
 
@@ -448,6 +452,8 @@ class ServiceClient:
             payload["guard_min_interval_ms"] = request.guard_min_interval_ms
         if request.enable_dynamic_spawning is not None:
             payload["enable_dynamic_spawning"] = request.enable_dynamic_spawning
+        if request.tracklet_reassembly is not None:
+            payload["tracklet_reassembly"] = request.tracklet_reassembly
         return payload
 
     def submit(self, request: ServiceRequest) -> dict[str, Any]:

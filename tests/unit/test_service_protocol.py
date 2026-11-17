@@ -180,3 +180,50 @@ def test_protocol_rejects_invalid_speaker_count(invalid_val):
                 "speaker_count": invalid_val,
             }
         )
+
+
+@pytest.mark.parametrize("value", [True, False])
+def test_protocol_roundtrip_tracklet_reassembly(value: bool):
+    from funasr_transcriber.service_protocol import ServiceClient, ServiceRequest
+
+    request = ServiceRequest(
+        identifier="job-tracklet-proto",
+        action="submit",
+        input_audio=Path("/tmp/input.wav"),
+        output_dir=Path("/tmp/output"),
+        config_fingerprint="fp123",
+        tracklet_reassembly=value,
+    )
+    payload = ServiceClient._submit_payload(request)
+    assert payload["tracklet_reassembly"] is value
+    parsed = parse_request(payload)
+    assert parsed.tracklet_reassembly is value
+
+    dict_payload = request.to_dict()
+    assert dict_payload["tracklet_reassembly"] is value
+    assert parse_request(dict_payload).tracklet_reassembly is value
+
+
+def test_protocol_tracklet_reassembly_defaults_none_and_rejects_non_bool():
+    parsed = parse_request(
+        {
+            "id": "job-tracklet-default",
+            "action": "submit",
+            "input_audio": "/tmp/input.wav",
+            "output_dir": "/tmp/output",
+            "config_fingerprint": "fp123",
+        }
+    )
+    assert parsed.tracklet_reassembly is None
+
+    with pytest.raises(ServiceProtocolError, match="tracklet_reassembly"):
+        parse_request(
+            {
+                "id": "job-tracklet-bad",
+                "action": "submit",
+                "input_audio": "/tmp/input.wav",
+                "output_dir": "/tmp/output",
+                "config_fingerprint": "fp123",
+                "tracklet_reassembly": "yes",
+            }
+        )

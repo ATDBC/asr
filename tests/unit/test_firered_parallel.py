@@ -627,3 +627,38 @@ def test_parallel_owner_fails_before_aed_when_one_batch_cannot_fit(tmp_path):
         )
 
     assert not any(call[0] == "aed" for call in first.calls + second.calls)
+
+
+def test_parallel_streaming_emits_vad_aed_batch_and_tail_progress(tmp_path):
+    first = _StreamingWorker(pid=101)
+    second = _StreamingWorker(pid=102)
+    punc = _FakePuncOwner(pid=103)
+    snapshots = iter(
+        (
+            GpuMemorySnapshot(24_576, 13_444, {101: 3_126, 102: 2_704}),
+            GpuMemorySnapshot(24_576, 13_444, {101: 3_126, 102: 2_704}),
+        )
+    )
+    owner = ParallelFireRedWorkerClient(
+        first,
+        second,
+        punc_owner=punc,
+        gpu_safety_margin_mib=1_536,
+        gpu_memory_provider=lambda pids: next(snapshots),
+    )
+    events: list[dict[str, object]] = []
+
+    owner.transcribe(
+        tmp_path / "audio.wav",
+        [[0, 1000], [1000, 2000], [2000, 3500]],
+        progress_callback=events.append,
+    )
+
+    assert events[0] == {"subphase": "vad"}
+    aed_events = [item for item in events if item.get("subphase") == "aed"]
+    assert aed_events[0]["batch_done"] == 0
+    batch_total = aed_events[0]["batch_total"]
+    assert batch_total >= 1
+    assert aed_events[-1]["batch_done"] == batch_total
+    assert aed_events[-1]["speech_ms_done"] == aed_events[-1]["speech_ms_total"] == 3500
+    assert events[-1]["subphase"] == "align_punc_tail"

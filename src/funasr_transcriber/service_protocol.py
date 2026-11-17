@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import socket
 from typing import Any, BinaryIO, Mapping
+import uuid
 
 from .config import AppConfig
 from .errors import TranscriptionError
@@ -224,7 +225,7 @@ def parse_request(payload: Mapping[str, Any]) -> ServiceRequest:
 
     identifier = _required_identifier(payload)
     action = str(payload.get("action") or "")
-    if action not in {"health", "submit", "wait", "stop"}:
+    if action not in {"health", "progress", "submit", "wait", "stop"}:
         raise ServiceProtocolError(f"unsupported service action: {action}")
     if action == "wait":
         job_id = str(payload.get("job_id") or "").strip()
@@ -416,8 +417,19 @@ class ServiceClient:
             )
         return terminal
 
-    def health(self, identifier: str) -> dict[str, Any]:
-        return self._terminal(self._exchange({"id": identifier, "action": "health"}), identifier)
+    def health(self, identifier: str | None = None) -> dict[str, Any]:
+        req_id = identifier or uuid.uuid4().hex
+        return self._terminal(
+            self._exchange({"id": req_id, "action": "health"}),
+            req_id,
+        )
+
+    def progress(self, identifier: str | None = None) -> dict[str, Any]:
+        req_id = identifier or uuid.uuid4().hex
+        return self._terminal(
+            self._exchange({"id": req_id, "action": "progress"}),
+            req_id,
+        )
 
     @staticmethod
     def _submit_payload(request: ServiceRequest) -> dict[str, object]:

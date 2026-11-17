@@ -533,3 +533,193 @@ def test_cli_flags_tracklet_reassembly(tmp_path: Path):
             "--enable-tracklet-reassembly",
             "--disable-tracklet-reassembly",
         ])
+
+
+def test_format_job_progress_covers_stages_aed_batch_and_queue():
+    vad = cli.format_job_progress(
+        {
+            "active_job": {
+                "job_id": "j1",
+                "stage": "asr",
+                "stage_index": 3,
+                "stage_total": 7,
+                "elapsed_seconds": 4.2,
+                "stage_elapsed_seconds": 1.1,
+                "subphase": "vad",
+            }
+        },
+        "j1",
+    )
+    assert vad is not None
+    assert "[3/7] 语音识别: 语音活动检测 (VAD)..." in vad[2]
+    assert vad[3] is True
+
+    aed = cli.format_job_progress(
+        {
+            "active_job": {
+                "job_id": "j1",
+                "stage": "asr",
+                "stage_index": 3,
+                "stage_total": 7,
+                "elapsed_seconds": 7.5,
+                "stage_elapsed_seconds": 4.0,
+                "subphase": "aed",
+                "aed_batch_done": 2,
+                "aed_batch_total": 4,
+                "aed_speech_ms_done": 15_000,
+                "aed_speech_ms_total": 30_000,
+            }
+        },
+        "j1",
+    )
+    assert aed is not None
+    assert "2/4 批 (50.0% · 音频 15s/30s)" in aed[2]
+
+    queued = cli.format_job_progress(
+        {
+            "active_job_id": "j0",
+            "queued_job_ids": ["j1", "j2"],
+            "active_job": {"job_id": "j0", "stage": "asr"},
+        },
+        "j2",
+        wait_elapsed_seconds=3.2,
+    )
+    assert queued is not None
+    assert "[排队中] 前方还有 2 个任务" in queued[2]
+
+
+def test_wait_with_progress_streams_major_events_and_tty_updates(monkeypatch):
+    import io
+
+    snapshots = iter([
+        {
+            "active_job": {
+                "job_id": "job-1",
+                "stage": "normalize",
+                "stage_index": 1,
+                "stage_total": 4,
+                "elapsed_seconds": 0.2,
+                "stage_elapsed_seconds": 0.2,
+            }
+        },
+        {
+            "active_job": {
+                "job_id": "job-1",
+                "stage": "asr",
+                "stage_index": 2,
+                "stage_total": 4,
+                "elapsed_seconds": 1.0,
+                "stage_elapsed_seconds": 0.5,
+                "subphase": "aed",
+                "aed_batch_done": 1,
+                "aed_batch_total": 2,
+                "aed_speech_ms_done": 5_000,
+                "aed_speech_ms_total": 10_000,
+            }
+        },
+        {
+            "active_job": {
+                "job_id": "job-1",
+                "stage": "asr",
+                "stage_index": 2,
+                "stage_total": 4,
+                "elapsed_seconds": 1.4,
+                "stage_elapsed_seconds": 0.9,
+                "subphase": "aed",
+                "aed_batch_done": 2,
+                "aed_batch_total": 2,
+                "aed_speech_ms_done": 10_000,
+                "aed_speech_ms_total": 10_000,
+            }
+        },
+    ])
+
+    class FakeProgressClient:
+        def progress(self, identifier=None):
+            return next(snapshots, None)
+
+        def wait(self, job_id, identifier):
+            import time
+            time.sleep(0.08)
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "result": {"output_dir": "/tmp/out", "elapsed_seconds": 2.345},
+            }
+
+    buf = io.StringIO()
+    completed = cli._wait_with_progress(
+        FakeProgressClient(),
+        "job-1",
+        stream=buf,
+        poll_interval=0.015,
+        initial_delay=0.0,
+    )
+    assert completed["result"]["output_dir"] == "/tmp/out"
+    output = buf.getvalue()
+    assert "[1/4] 音频标准化" in output
+    assert "1/2 批 (50.0% · 音频 5s/10s)" in output
+    assert "完成，总耗时 2.3s" in output
+
+    class TtyBuffer(io.StringIO):
+        def isatty(self):
+            return True
+
+    tty_snapshots = iter([
+        {
+            "active_job": {
+                "job_id": "job-2",
+                "stage": "asr",
+                "stage_index": 1,
+                "stage_total": 2,
+                "elapsed_seconds": 0.5,
+                "stage_elapsed_seconds": 0.5,
+                "subphase": "aed",
+                "aed_batch_done": 1,
+                "aed_batch_total": 2,
+                "aed_speech_ms_done": 5_000,
+                "aed_speech_ms_total": 10_000,
+            }
+        },
+        {
+            "active_job": {
+                "job_id": "job-2",
+                "stage": "asr",
+                "stage_index": 1,
+                "stage_total": 2,
+                "elapsed_seconds": 0.9,
+                "stage_elapsed_seconds": 0.9,
+                "subphase": "aed",
+                "aed_batch_done": 2,
+                "aed_batch_total": 2,
+                "aed_speech_ms_done": 10_000,
+                "aed_speech_ms_total": 10_000,
+            }
+        },
+    ])
+
+    class FakeTtyClient:
+        def progress(self, identifier=None):
+            return next(tty_snapshots, None)
+
+        def wait(self, job_id, identifier):
+            import time
+            time.sleep(0.06)
+            return {
+                "ok": True,
+                "job_id": job_id,
+                "result": {"output_dir": "/tmp/out", "elapsed_seconds": 1.2},
+            }
+
+    monkeypatch.setenv("TERM", "xterm-256color")
+    tty_buf = TtyBuffer()
+    cli._wait_with_progress(
+        FakeTtyClient(),
+        "job-2",
+        stream=tty_buf,
+        poll_interval=0.015,
+        initial_delay=0.0,
+    )
+    tty_out = tty_buf.getvalue()
+    assert "\r\x1b[K" in tty_out
+    assert "完成，总耗时 1.2s" in tty_out

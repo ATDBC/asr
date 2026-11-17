@@ -1839,3 +1839,93 @@ def test_job_runner_omits_scd_diagnostics_when_diagnostics_level_off(
     assert (output / "diagnostics.json").is_file()
     assert not (output / "diagnostics" / "scd_only.txt").exists()
     assert not (output / "diagnostics" / "scd_only.json").exists()
+
+
+def test_job_progress_tracker_and_daemon_snapshot_track_stages_and_queue():
+    tracker = service_module.JobProgressTracker()
+    tracker.start_job("job-1", "sample.wav", ("normalize", "diarization", "asr", "output"))
+    tracker.set_audio_duration_ms(45_000)
+    tracker.enter_stage("asr")
+    tracker.update_asr_progress({
+        "subphase": "aed",
+        "batch_done": 1,
+        "batch_total": 3,
+        "speech_ms_done": 12_000,
+        "speech_ms_total": 36_000,
+    })
+    snap = tracker.snapshot()
+    assert snap is not None
+    assert snap["job_id"] == "job-1"
+    assert snap["audio_duration_ms"] == 45_000
+    assert snap["stage"] == "asr"
+    assert snap["stage_index"] == 3
+    assert snap["stage_total"] == 4
+    assert snap["aed_batch_done"] == 1
+    assert snap["aed_batch_total"] == 3
+    assert snap["aed_speech_ms_done"] == 12_000
+    tracker.clear_job("job-1")
+    assert tracker.snapshot() is None
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def run_job(request):
+        if request.identifier == "first":
+            started.set()
+            assert release.wait(timeout=2)
+        return {"output_dir": request.identifier}
+
+    daemon = DaemonService(queue_limit=4, run_job=run_job)
+    daemon.start()
+    try:
+        daemon.accept(ServiceRequest(identifier="first", action="submit", config_fingerprint="fp"))
+        assert started.wait(timeout=2)
+        daemon.accept(ServiceRequest(identifier="second", action="submit", config_fingerprint="fp"))
+        board = daemon.snapshot()
+        assert board["active_job_id"] == "first"
+        assert board["queued_job_ids"] == ["second"]
+        assert board["queue_depth"] == 2
+        release.set()
+        daemon.result_for("second").result(timeout=2)
+        idle = daemon.snapshot()
+        assert idle["active_job_id"] is None
+        assert idle["queued_job_ids"] == []
+        assert idle["queue_depth"] == 0
+    finally:
+        daemon.request_stop()
+        assert daemon.wait_stopped(timeout=2)
+
+
+def test_socket_server_progress_action_returns_active_job_snapshot(tmp_path):
+    tracker = service_module.JobProgressTracker()
+    tracker.start_job("job-live", "story.wav", ("normalize", "asr", "output"))
+    tracker.enter_stage("asr")
+    tracker.update_asr_progress({
+        "subphase": "aed",
+        "batch_done": 2,
+        "batch_total": 4,
+        "speech_ms_done": 8000,
+        "speech_ms_total": 16000,
+    })
+
+    paths = ServicePaths.from_work_dir(tmp_path)
+    daemon = DaemonService(
+        queue_limit=1,
+        run_job=lambda request: {"output_dir": request.identifier},
+    )
+    server = ServiceSocketServer(
+        paths,
+        daemon,
+        config_fingerprint="fp",
+        progress_getter=tracker.snapshot,
+    )
+    server.start()
+    client = ServiceClient(paths, timeout_seconds=1)
+    try:
+        progress = client.progress("prog-check")
+        assert progress["ok"] is True
+        assert progress["active_job"]["job_id"] == "job-live"
+        assert progress["active_job"]["aed_batch_done"] == 2
+        assert progress["active_job"]["aed_batch_total"] == 4
+    finally:
+        server.close()

@@ -4,9 +4,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from queue import Empty, Queue
+import threading
 from time import perf_counter
 
 from .firered_scheduler import BatchCostModel, BatchDecision, MemoryFirstBatchPacker
@@ -425,6 +426,7 @@ class ParallelFireRedWorkerClient:
         started: float,
         vad_seconds: float,
         plan_seconds: float,
+        progress_callback: Callable[[dict[str, object]], None] | None = None,
     ) -> AsrResult:
         """Overlap AED batch events with one independent Punc owner."""
 
@@ -491,14 +493,55 @@ class ParallelFireRedWorkerClient:
                 "max_queue_depth": max_queue_depth,
             }
 
+        batch_total = sum(len(worker_plan) for worker_plan in plans)
+        speech_ms_total = sum(
+            max(0, int(item["end_ms"]) - int(item["start_ms"]))
+            for worker_plan in plans
+            for batch in worker_plan
+            for item in batch
+        )
+        progress_lock = threading.Lock()
+        progress_state = {"batch_done": 0, "speech_ms_done": 0}
+        if progress_callback is not None:
+            progress_callback({
+                "subphase": "aed",
+                "batch_done": 0,
+                "batch_total": batch_total,
+                "speech_ms_done": 0,
+                "speech_ms_total": speech_ms_total,
+            })
+
         def execute(
             client: Any,
             worker_plan: list[list[dict[str, int]]],
         ) -> tuple[dict[str, object], float]:
+            batch_speech = [
+                sum(max(0, int(item["end_ms"]) - int(item["start_ms"])) for item in batch)
+                for batch in worker_plan
+            ]
+            local_idx = 0
+
             def on_event(event: dict[str, object]) -> None:
+                nonlocal local_idx
                 raw = event.get("aed_results")
                 if isinstance(raw, list) and raw:
                     queue.put(raw)
+                if progress_callback is not None:
+                    ms = batch_speech[local_idx] if local_idx < len(batch_speech) else 0
+                    local_idx += 1
+                    with progress_lock:
+                        progress_state["batch_done"] = min(
+                            batch_total,
+                            progress_state["batch_done"] + 1,
+                        )
+                        progress_state["speech_ms_done"] += ms
+                        progress_callback({
+                            "subphase": "aed",
+                            "batch_done": progress_state["batch_done"],
+                            "batch_total": batch_total,
+                            "speech_ms_done": progress_state["speech_ms_done"],
+                            "speech_ms_total": speech_ms_total,
+                        })
 
             worker_started = perf_counter()
             try:
@@ -523,6 +566,14 @@ class ParallelFireRedWorkerClient:
             ]
             timed_responses = [future.result() for future in futures]
             aed_ended = perf_counter()
+            if progress_callback is not None:
+                progress_callback({
+                    "subphase": "align_punc_tail",
+                    "batch_done": batch_total,
+                    "batch_total": batch_total,
+                    "speech_ms_done": speech_ms_total,
+                    "speech_ms_total": speech_ms_total,
+                })
             punc_metrics = punc_future.result()
         aed_wall_seconds = aed_ended - aed_started
         responses = [item[0] for item in timed_responses]
@@ -637,10 +688,13 @@ class ParallelFireRedWorkerClient:
         self,
         audio_path: Path,
         vad_segments_ms: list[list[int]] | None = None,
+        progress_callback: Callable[[dict[str, object]], None] | None = None,
     ) -> AsrResult:
         if vad_segments_ms is None:
             return self.worker0.transcribe(audio_path)
         started = perf_counter()
+        if progress_callback is not None:
+            progress_callback({"subphase": "vad"})
         vad_started = perf_counter()
         refined = self.worker0.refine_vad(audio_path, vad_segments_ms)
         vad_seconds = perf_counter() - vad_started
@@ -706,7 +760,23 @@ class ParallelFireRedWorkerClient:
                 started,
                 vad_seconds,
                 plan_seconds,
+                progress_callback=progress_callback,
             )
+        fb_batch_total = sum(len(worker_plan) for worker_plan in plans)
+        fb_speech_total = sum(
+            max(0, int(item["end_ms"]) - int(item["start_ms"]))
+            for worker_plan in plans
+            for batch in worker_plan
+            for item in batch
+        )
+        if progress_callback is not None:
+            progress_callback({
+                "subphase": "aed",
+                "batch_done": 0,
+                "batch_total": fb_batch_total,
+                "speech_ms_done": 0,
+                "speech_ms_total": fb_speech_total,
+            })
         aed_started = perf_counter()
         def execute(client: Any, worker_plan: list[list[dict[str, int]]]):
             started = perf_counter()
@@ -743,6 +813,14 @@ class ParallelFireRedWorkerClient:
             if isinstance(raw, list):
                 merged.extend(item for item in raw if isinstance(item, dict))
             duration_ms = max(duration_ms, int(response.get("duration_ms") or 0))
+        if progress_callback is not None:
+            progress_callback({
+                "subphase": "align_punc_tail",
+                "batch_done": fb_batch_total,
+                "batch_total": fb_batch_total,
+                "speech_ms_done": fb_speech_total,
+                "speech_ms_total": fb_speech_total,
+            })
         punc_started = perf_counter()
         punctuated = self.worker0.punctuate(
             audio_path,
@@ -939,11 +1017,14 @@ class WeightedAedPuncWorkerClient(ParallelFireRedWorkerClient):
         self,
         audio_path: Path,
         vad_segments_ms: list[list[int]] | None = None,
+        progress_callback: Callable[[dict[str, object]], None] | None = None,
     ) -> AsrResult:
         if vad_segments_ms is None:
             raise ValueError("weighted AED/Punc streaming requires VAD segments")
 
         started = perf_counter()
+        if progress_callback is not None:
+            progress_callback({"subphase": "vad"})
         vad_started = perf_counter()
         refined = self.worker0.refine_vad(audio_path, vad_segments_ms)
         vad_seconds = perf_counter() - vad_started
@@ -989,6 +1070,7 @@ class WeightedAedPuncWorkerClient(ParallelFireRedWorkerClient):
             started,
             vad_seconds,
             plan_seconds,
+            progress_callback=progress_callback,
         )
         parallel = self.last_response["metrics"]["parallel"]
         parallel.pop("memory", None)
@@ -1019,7 +1101,10 @@ class WeightedAedPuncWorkerClient(ParallelFireRedWorkerClient):
 
 
     def transcribe_crops(
-        self, plan: CropPlan
+        self,
+        plan: CropPlan,
+        *,
+        progress_callback: Callable[[dict[str, object]], None] | None = None,
     ) -> tuple[CropTranscript, ...]:
         """Freeze global multi-crop batch plan before issuing any AED request."""
         started = perf_counter()
@@ -1114,6 +1199,21 @@ class WeightedAedPuncWorkerClient(ParallelFireRedWorkerClient):
                 )
             return response, perf_counter() - lane_started
 
+        crop_batch_total = sum(len(wp) for wp in worker_plans)
+        crop_speech_total = sum(
+            max(0, int(item["end_ms"]) - int(item["start_ms"]))
+            for wp in worker_plans
+            for batch in wp
+            for item in batch
+        )
+        if progress_callback is not None:
+            progress_callback({
+                "subphase": "aed",
+                "batch_done": 0,
+                "batch_total": crop_batch_total,
+                "speech_ms_done": 0,
+                "speech_ms_total": crop_speech_total,
+            })
         aed_started = perf_counter()
         with ThreadPoolExecutor(max_workers=worker_count) as executor:
             futures = [
@@ -1154,6 +1254,14 @@ class WeightedAedPuncWorkerClient(ParallelFireRedWorkerClient):
             aed_metrics.extend(w_metrics)
             worker_batch_metrics.append(w_metrics)
 
+        if progress_callback is not None:
+            progress_callback({
+                "subphase": "align_punc_tail",
+                "batch_done": crop_batch_total,
+                "batch_total": crop_batch_total,
+                "speech_ms_done": crop_speech_total,
+                "speech_ms_total": crop_speech_total,
+            })
         punc_started = perf_counter()
         transcripts: list[CropTranscript] = []
         no_speech_count = 0

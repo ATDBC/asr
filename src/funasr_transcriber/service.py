@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+from collections import deque
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
 import inspect
@@ -15,7 +16,7 @@ import shutil
 import socketserver
 import sys
 import threading
-from time import perf_counter
+from time import monotonic, perf_counter
 from typing import Any, Callable
 
 from .alignment import attribute_by_segment
@@ -391,6 +392,8 @@ def run_normal_branches(
     spawn_min_solo_ratio: float = 0.70,
     spawn_max_concurrent_ratio: float = 0.25,
     tracklet_reassembly: bool = True,
+    stage_callback: Callable[[str], None] | None = None,
+    asr_progress_callback: Callable[[dict[str, object]], None] | None = None,
 ) -> NormalBranchResult:
     """Run diarization first, then transcribe each speaker segment as a VAD segment."""
 
@@ -408,6 +411,8 @@ def run_normal_branches(
                 "seconds": ended_at - started_at,
             }
 
+    if stage_callback is not None:
+        stage_callback("diarization")
     speaker_segments, speaker_metrics = measure(
         "diarization",
         _run_speaker,
@@ -425,6 +430,8 @@ def run_normal_branches(
     nem_seconds = 0.0
     refine_stats: dict[str, int] | None = None
     if nemotron_future is not None:
+        if stage_callback is not None:
+            stage_callback("nemotron_refinement")
         from .segment_refiner import refine_segments_with_nemotron
 
         refine_start = perf_counter()
@@ -471,7 +478,11 @@ def run_normal_branches(
             "inserted_count": refiner_stats.get("inserted_count", 0),
         }
 
+    if stage_callback is not None:
+        stage_callback("asr")
     if vad_prefetch_future is not None:
+        if asr_progress_callback is not None:
+            asr_progress_callback({"subphase": "vad"})
         wait_started = perf_counter()
         global_vad_segments, worker_seconds = vad_prefetch_future.result()
         branch_metrics["vad_prefetch"] = {
@@ -484,11 +495,21 @@ def run_normal_branches(
             ),
         }
 
+    asr_kwargs: dict[str, Any] = {}
+    if asr_progress_callback is not None:
+        try:
+            asr_params = inspect.signature(asr_owner.transcribe).parameters
+        except (TypeError, ValueError):
+            asr_params = {}
+        if "progress_callback" in asr_params:
+            asr_kwargs["progress_callback"] = asr_progress_callback
     asr_result: AsrResult = measure(
         "asr",
-        asr_owner.transcribe,
-        Path(normalized),
-        [[segment.start_ms, segment.end_ms] for segment in speaker_segments],
+        lambda: asr_owner.transcribe(
+            Path(normalized),
+            [[segment.start_ms, segment.end_ms] for segment in speaker_segments],
+            **asr_kwargs,
+        ),
     )
     asr_response = getattr(asr_owner, "last_response", {})
     if isinstance(asr_response, dict):
@@ -610,6 +631,8 @@ class DaemonService:
         self._queue: queue.Queue[_QueuedJob] = queue.Queue(maxsize=queue_limit)
         self._run_job = run_job
         self._futures: dict[str, Future[dict[str, object]]] = {}
+        self._pending_order: deque[str] = deque()
+        self._active_job_id: str | None = None
         self._pending_count = 0
         self._lock = threading.Lock()
         self._draining = False
@@ -621,6 +644,15 @@ class DaemonService:
     @property
     def stopped(self) -> bool:
         return self._stopped.is_set()
+
+    def snapshot(self) -> dict[str, object]:
+        """Return queue depth, active job id, and waiting job ids in FIFO order."""
+        with self._lock:
+            return {
+                "queue_depth": self._pending_count,
+                "active_job_id": self._active_job_id,
+                "queued_job_ids": list(self._pending_order),
+            }
 
     def start(self) -> None:
         with self._lock:
@@ -658,6 +690,7 @@ class DaemonService:
             except queue.Full as exc:
                 raise ServiceBusyError("service queue is full") from exc
             self._futures[request.identifier] = future
+            self._pending_order.append(request.identifier)
             self._pending_count += 1
             return future, self._pending_count
 
@@ -689,6 +722,12 @@ class DaemonService:
                         if self._draining:
                             return
                     continue
+                with self._lock:
+                    try:
+                        self._pending_order.remove(queued.request.identifier)
+                    except ValueError:
+                        pass
+                    self._active_job_id = queued.request.identifier
                 try:
                     result = self._run_job(queued.request)
                 except BaseException as exc:
@@ -698,10 +737,130 @@ class DaemonService:
                     queued.future.set_result(result)
                 finally:
                     with self._lock:
+                        self._active_job_id = None
                         self._pending_count -= 1
                     self._queue.task_done()
         finally:
             self._stopped.set()
+
+
+class JobProgressTracker:
+    """Thread-safe stage and AED-batch progress tracker for the active job."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._state: dict[str, object] | None = None
+
+    def start_job(
+        self,
+        job_id: str,
+        input_audio: str,
+        stages: tuple[str, ...],
+    ) -> None:
+        now = monotonic()
+        first_stage = stages[0] if stages else "normalize"
+        with self._lock:
+            self._state = {
+                "job_id": job_id,
+                "input_audio": input_audio,
+                "stages": stages,
+                "stage": first_stage,
+                "stage_index": 1,
+                "stage_total": len(stages),
+                "started_at": now,
+                "stage_started_at": now,
+                "audio_duration_ms": None,
+                "subphase": None,
+                "aed_batch_done": None,
+                "aed_batch_total": None,
+                "aed_speech_ms_done": None,
+                "aed_speech_ms_total": None,
+                "crop_done": None,
+                "crop_total": None,
+            }
+
+    def set_audio_duration_ms(self, duration_ms: int) -> None:
+        with self._lock:
+            if self._state is not None:
+                self._state["audio_duration_ms"] = int(duration_ms)
+
+    def enter_stage(self, stage: str) -> None:
+        now = monotonic()
+        with self._lock:
+            if self._state is None:
+                return
+            stages: tuple[str, ...] = self._state["stages"]  # type: ignore[assignment]
+            try:
+                stage_index = stages.index(stage) + 1
+            except ValueError:
+                stage_index = int(self._state["stage_index"])  # type: ignore[arg-type]
+            self._state["stage"] = stage
+            self._state["stage_index"] = stage_index
+            self._state["stage_started_at"] = now
+            self._state["subphase"] = None
+            self._state["aed_batch_done"] = None
+            self._state["aed_batch_total"] = None
+            self._state["aed_speech_ms_done"] = None
+            self._state["aed_speech_ms_total"] = None
+            self._state["crop_done"] = None
+            self._state["crop_total"] = None
+
+    def update_asr_progress(
+        self,
+        payload: dict[str, object],
+        *,
+        crop_done: int | None = None,
+        crop_total: int | None = None,
+    ) -> None:
+        with self._lock:
+            if self._state is None:
+                return
+            if "subphase" in payload:
+                self._state["subphase"] = payload["subphase"]
+            for src_key, dst_key in (
+                ("batch_done", "aed_batch_done"),
+                ("batch_total", "aed_batch_total"),
+                ("speech_ms_done", "aed_speech_ms_done"),
+                ("speech_ms_total", "aed_speech_ms_total"),
+            ):
+                if src_key in payload and payload[src_key] is not None:
+                    self._state[dst_key] = int(payload[src_key])  # type: ignore[arg-type]
+            if crop_done is not None:
+                self._state["crop_done"] = int(crop_done)
+            if crop_total is not None:
+                self._state["crop_total"] = int(crop_total)
+
+    def clear_job(self, job_id: str) -> None:
+        with self._lock:
+            if self._state is not None and self._state.get("job_id") == job_id:
+                self._state = None
+
+    def snapshot(self) -> dict[str, object] | None:
+        now = monotonic()
+        with self._lock:
+            if self._state is None:
+                return None
+            started_at = float(self._state["started_at"])  # type: ignore[arg-type]
+            stage_started_at = float(self._state["stage_started_at"])  # type: ignore[arg-type]
+            return {
+                "job_id": self._state["job_id"],
+                "input_audio": self._state["input_audio"],
+                "audio_duration_ms": self._state["audio_duration_ms"],
+                "stage": self._state["stage"],
+                "stage_index": self._state["stage_index"],
+                "stage_total": self._state["stage_total"],
+                "elapsed_seconds": round(max(0.0, now - started_at), 3),
+                "stage_elapsed_seconds": round(
+                    max(0.0, now - stage_started_at), 3
+                ),
+                "subphase": self._state["subphase"],
+                "aed_batch_done": self._state["aed_batch_done"],
+                "aed_batch_total": self._state["aed_batch_total"],
+                "aed_speech_ms_done": self._state["aed_speech_ms_done"],
+                "aed_speech_ms_total": self._state["aed_speech_ms_total"],
+                "crop_done": self._state["crop_done"],
+                "crop_total": self._state["crop_total"],
+            }
 
 
 class _ThreadingUnixStreamServer(
@@ -719,11 +878,31 @@ class _ServiceRequestHandler(socketserver.StreamRequestHandler):
             request = parse_request(read_message(self.rfile))
             identifier = request.identifier
             if request.action == "health":
+                extra_health = (
+                    host.health_getter()
+                    if host.health_getter is not None
+                    else {}
+                )
                 payload: dict[str, object] = {
                     "id": identifier,
                     "ok": True,
                     "terminal": True,
                     "status": "ready",
+                    **host.daemon.snapshot(),
+                    **extra_health,
+                }
+            elif request.action == "progress":
+                active_job = (
+                    host.progress_getter()
+                    if host.progress_getter is not None
+                    else None
+                )
+                payload = {
+                    "id": identifier,
+                    "ok": True,
+                    "terminal": True,
+                    **host.daemon.snapshot(),
+                    "active_job": active_job,
                 }
             elif request.action == "submit":
                 if request.config_fingerprint != host.config_fingerprint:
@@ -784,11 +963,15 @@ class ServiceSocketServer:
         daemon: DaemonService,
         config_fingerprint: str,
         remove_socket_on_close: bool = True,
+        health_getter: Callable[[], dict[str, object]] | None = None,
+        progress_getter: Callable[[], dict[str, object] | None] | None = None,
     ):
         self.paths = paths
         self.daemon = daemon
         self.config_fingerprint = str(config_fingerprint)
         self._remove_socket_on_close = remove_socket_on_close
+        self.health_getter = health_getter
+        self.progress_getter = progress_getter
         self._server: _ThreadingUnixStreamServer | None = None
         self._thread: threading.Thread | None = None
         self._watcher: threading.Thread | None = None
@@ -892,6 +1075,10 @@ class ServiceJobRunner:
         self._active_overlap_pid: int | None = None
         self._active_nemotron_pid: int | None = None
         self._capture_overlap_pid = False
+        self._progress = JobProgressTracker()
+
+    def active_job_progress(self) -> dict[str, object] | None:
+        return self._progress.snapshot()
 
     @staticmethod
     def _staging_output_dir(output_dir: Path, request_id: str) -> Path:
@@ -1149,6 +1336,7 @@ class ServiceJobRunner:
         asr_owner = self.hot_host.asr_owner
         branch_metrics: dict[str, dict[str, object]] = {}
 
+        self._progress.enter_stage("diarization")
         speaker_started = perf_counter()
         segments, speaker_metrics = _run_speaker(
             speaker_owner,
@@ -1170,6 +1358,7 @@ class ServiceJobRunner:
         if overlap_enabled:
             overlap_windows = extract_overlap_windows_from_segments(segments)
             if overlap_windows:
+                self._progress.enter_stage("overlap")
                 overlap_started = perf_counter()
                 before_release = (
                     self._gpu_sampler("cuda:0")
@@ -1243,8 +1432,16 @@ class ServiceJobRunner:
             raise TranscriptionError(
                 "resident FireRed owner does not support independent AED crops"
             )
+        self._progress.enter_stage("asr")
         asr_started = perf_counter()
-        crop_results = transcribe_crops(crop_plan)
+        crop_kwargs: dict[str, Any] = {}
+        try:
+            crop_params = inspect.signature(transcribe_crops).parameters
+        except (TypeError, ValueError):
+            crop_params = {}
+        if "progress_callback" in crop_params:
+            crop_kwargs["progress_callback"] = self._progress.update_asr_progress
+        crop_results = transcribe_crops(crop_plan, **crop_kwargs)
         asr_result, attributed = attribute_crop_results(
             tuple(crop_results), segments, crop_plan.duration_ms
         )
@@ -1386,6 +1583,42 @@ class ServiceJobRunner:
         self._capture_overlap_pid = diagnostics_level in {"resources", "deep"}
         if not self.hot_host.started:
             self.hot_host.start()
+        use_tracklet_reassembly = bool(
+            request.tracklet_reassembly
+            if request.tracklet_reassembly is not None
+            else self.config.nemotron.tracklet_reassembly
+        )
+        run_tracklet_pipeline = bool(
+            request.nemotron_reassembly
+            and self.config.diarization.backend != "nemotron3"
+            and use_tracklet_reassembly
+            and not request.overlap_enabled
+        )
+        planned_stages: list[str] = ["normalize", "diarization"]
+        if self.config.diarization.backend == "nemotron3":
+            if request.overlap_enabled:
+                planned_stages.append("overlap")
+            planned_stages.extend(["asr", "alignment"])
+        else:
+            if request.nemotron_reassembly:
+                planned_stages.append("nemotron_refinement")
+            planned_stages.append("asr")
+            planned_stages.append(
+                "tracklet_alignment" if run_tracklet_pipeline else "alignment"
+            )
+            if not run_tracklet_pipeline and request.overlap_enabled:
+                planned_stages.append("overlap")
+            if request.nemotron_reassembly and not run_tracklet_pipeline:
+                planned_stages.append("nemotron_reassembly")
+        planned_stages.append("cache_cleanup")
+        if request.llm_enabled:
+            planned_stages.append("llm_correction")
+        planned_stages.append("output")
+        self._progress.start_job(
+            request.identifier,
+            input_audio.name,
+            tuple(planned_stages),
+        )
         measurement_started = perf_counter()
         sampler = self._start_resource_sampler(request, diagnostics_level)
         try:
@@ -1426,7 +1659,9 @@ class ServiceJobRunner:
                 input_audio,
                 self.config.general.max_audio_seconds,
             )
+            self._progress.set_audio_duration_ms(input_info.duration_ms)
             normalized = job_dir / "normalized.wav"
+            self._progress.enter_stage("normalize")
             self._normalize(
                 input_audio,
                 normalized,
@@ -1536,6 +1771,8 @@ class ServiceJobRunner:
                         spawn_min_solo_ratio=self.config.nemotron.spawn_min_solo_ratio,
                         spawn_max_concurrent_ratio=self.config.nemotron.spawn_max_concurrent_ratio,
                         tracklet_reassembly=use_tracklet_reassembly,
+                        stage_callback=self._progress.enter_stage,
+                        asr_progress_callback=self._progress.update_asr_progress,
                     )
             for branch_name, branch in branches.branch_metrics.items():
                 seconds = branch.get("seconds")
@@ -1604,6 +1841,7 @@ class ServiceJobRunner:
             scd_report: dict[str, object] | None = None
             hybrid_result = None
             if run_tracklet_pipeline:
+                self._progress.enter_stage("tracklet_alignment")
                 with diagnostics.stage("tracklet_alignment"):
                     tracklet_callables = _build_speaker_tracklet_callables(
                         speaker_owner,
@@ -1637,6 +1875,7 @@ class ServiceJobRunner:
                 )
                 final_transcript = result.transcript
             else:
+                self._progress.enter_stage("alignment")
                 if direct_attributed is None:
                     with diagnostics.stage("alignment"):
                         attributed = attribute_by_segment(
@@ -1646,6 +1885,11 @@ class ServiceJobRunner:
                 else:
                     attributed = direct_attributed
 
+                if (
+                    request.overlap_enabled
+                    and self.config.diarization.backend != "nemotron3"
+                ):
+                    self._progress.enter_stage("overlap")
                 enhancement = (
                     self._run_overlap_enhancement(
                         normalized,
@@ -1704,6 +1948,7 @@ class ServiceJobRunner:
                             )
                         diagnostics.runtime["nemotron_reassembly"] = nem_diag
                     else:
+                        self._progress.enter_stage("nemotron_reassembly")
                         # Fallback for offline tests or when refinement was not in normal branches
                         nemotron_worker_seconds = 0.0
                         if nemotron_future is not None:
@@ -1766,6 +2011,7 @@ class ServiceJobRunner:
                 raise TranscriptionError(
                     "resident FireRed owner cannot clean CUDA cache"
                 )
+            self._progress.enter_stage("cache_cleanup")
             cleanup_attempted = True
             cleanup_started = perf_counter()
             cleanup_metrics = cleanup()
@@ -1790,6 +2036,7 @@ class ServiceJobRunner:
                 profile_finished = True
 
             if request.llm_enabled:
+                self._progress.enter_stage("llm_correction")
                 with diagnostics.stage("llm_correction"):
                     corrector = self._create_llm_corrector(request)
                     llm_result = corrector.correct(
@@ -1805,6 +2052,7 @@ class ServiceJobRunner:
                 diagnostics.gpu_stages.clear()
             if scd_report is not None and diagnostics_level != "off":
                 _write_scd_diagnostics(staging_dir / "diagnostics", scd_report)
+            self._progress.enter_stage("output")
             output_started = perf_counter()
             export_transcript(
                 final_transcript,
@@ -1846,7 +2094,10 @@ class ServiceJobRunner:
                     published,
                     overwrite=True,
                 )
-            return {"output_dir": str(published)}
+            return {
+                "output_dir": str(published),
+                "elapsed_seconds": round(perf_counter() - measurement_started, 3),
+            }
         finally:
             if "asr_owner" in locals() and asr_owner is not None and hasattr(
                 asr_owner, "aed_budget_fraction"
@@ -1874,6 +2125,7 @@ class ServiceJobRunner:
             self._active_overlap_pid = None
             self._active_nemotron_pid = None
             self._capture_overlap_pid = False
+            self._progress.clear_job(request.identifier)
             shutil.rmtree(staging_dir, ignore_errors=True)
             if not request.keep_intermediate:
                 shutil.rmtree(job_dir, ignore_errors=True)
@@ -2056,6 +2308,8 @@ def run_daemon(config: AppConfig) -> None:
             daemon,
             fingerprint,
             remove_socket_on_close=False,
+            health_getter=lambda: {"active_job": runner.active_job_progress()},
+            progress_getter=runner.active_job_progress,
         )
         server.start()
         state_store.write(

@@ -8,8 +8,10 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
-from typing import Callable, Sequence
+from time import monotonic
+from typing import Any, Callable, Mapping, Sequence
 import uuid
 
 from .config import load_config
@@ -213,6 +215,282 @@ def submit_service_job(
     return client, request, client.submit(request)
 
 
+_STAGE_LABELS: dict[str, str] = {
+    "normalize": "音频标准化",
+    "diarization": "说话人分离",
+    "nemotron_refinement": "分段细化",
+    "asr": "语音识别",
+    "alignment": "说话人对齐与分段",
+    "tracklet_alignment": "说话人对齐与分段",
+    "nemotron_reassembly": "子句重排",
+    "overlap": "重叠说话分离",
+    "cache_cleanup": "清理显存缓存",
+    "llm_correction": "LLM 文本纠错",
+    "output": "导出结果",
+}
+
+
+def _format_duration_ms(duration_ms: int) -> str:
+    total_s = max(0, int(round(duration_ms / 1000)))
+    hours, rem = divmod(total_s, 3600)
+    minutes, seconds = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m{seconds:02d}s"
+    if minutes > 0:
+        return f"{minutes}m{seconds:02d}s"
+    return f"{seconds}s"
+
+
+def _format_elapsed(seconds: float) -> str:
+    value = max(0.0, float(seconds))
+    if value < 60:
+        return f"{value:.1f}s"
+    total_s = int(value)
+    hours, rem = divmod(total_s, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}h{minutes:02d}m{secs:02d}s"
+    return f"{minutes}m{secs:02d}s"
+
+
+def _progress_bar(ratio: float, width: int = 20) -> str:
+    clamped = max(0.0, min(1.0, ratio))
+    filled = int(round(width * clamped))
+    return "█" * filled + "░" * (width - filled)
+
+
+def format_job_progress(
+    health: Mapping[str, Any],
+    job_id: str,
+    *,
+    wait_elapsed_seconds: float = 0.0,
+) -> tuple[str, str, str, bool] | None:
+    """Format active or queued job progress from a service progress snapshot.
+
+    Returns ``(stage_group, event_key, line, is_major_change)`` or ``None``.
+    """
+
+    active_job = health.get("active_job")
+    if (
+        isinstance(active_job, Mapping)
+        and str(active_job.get("job_id") or "") == job_id
+    ):
+        stage = str(active_job.get("stage") or "")
+        stage_index = int(active_job.get("stage_index") or 1)
+        stage_total = int(active_job.get("stage_total") or 1)
+        label = _STAGE_LABELS.get(stage, stage)
+        stage_elapsed = float(active_job.get("stage_elapsed_seconds") or 0.0)
+        elapsed = float(active_job.get("elapsed_seconds") or wait_elapsed_seconds)
+        prefix = f"[{stage_index}/{stage_total}] {label}"
+        if stage == "asr":
+            crop_done = active_job.get("crop_done")
+            crop_total = active_job.get("crop_total")
+            crop_suffix = (
+                f" (片段 {int(crop_done)}/{int(crop_total)})"
+                if crop_done is not None and crop_total
+                else ""
+            )
+            subphase = str(active_job.get("subphase") or "")
+            batch_done = active_job.get("aed_batch_done")
+            batch_total = active_job.get("aed_batch_total")
+            speech_done = active_job.get("aed_speech_ms_done")
+            speech_total = active_job.get("aed_speech_ms_total")
+            if subphase == "vad":
+                text = (
+                    f"{prefix}{crop_suffix}: 语音活动检测 (VAD)... | "
+                    f"已耗时 {_format_elapsed(elapsed)}"
+                )
+                return (
+                    f"stage:{stage_index}:{stage}:vad",
+                    f"{stage}:{crop_done}:vad",
+                    text,
+                    True,
+                )
+            if (
+                subphase == "aed"
+                and batch_total is not None
+                and int(batch_total) > 0
+            ):
+                done_i = int(batch_done or 0)
+                total_i = int(batch_total)
+                s_done = int(speech_done or 0)
+                s_total = int(speech_total or 0)
+                ratio = (
+                    (s_done / s_total) if s_total > 0 else (done_i / total_i)
+                )
+                pct = min(100.0, max(0.0, ratio * 100.0))
+                bar = _progress_bar(ratio)
+                audio_part = (
+                    f" · 音频 {_format_duration_ms(s_done)}/{_format_duration_ms(s_total)}"
+                    if s_total > 0
+                    else ""
+                )
+                text = (
+                    f"{prefix}{crop_suffix} (AED): [{bar}] "
+                    f"{done_i}/{total_i} 批 ({pct:.1f}%{audio_part}) | "
+                    f"已耗时 {_format_elapsed(elapsed)}"
+                )
+                step = max(1, total_i // 10) if total_i > 20 else 1
+                is_major = (
+                    done_i in {0, 1, total_i} or done_i % step == 0
+                )
+                return (
+                    f"stage:{stage_index}:{stage}:aed",
+                    f"{stage}:{crop_done}:aed:{done_i}/{total_i}",
+                    text,
+                    is_major,
+                )
+            if subphase == "align_punc_tail":
+                total_i = int(batch_total or 0)
+                detail = (
+                    f"AED {total_i}/{total_i} 批完成，对齐与标点收尾中..."
+                    if total_i > 0
+                    else "对齐与标点收尾中..."
+                )
+                text = (
+                    f"{prefix}{crop_suffix}: {detail} | "
+                    f"已耗时 {_format_elapsed(elapsed)}"
+                )
+                return (
+                    f"stage:{stage_index}:{stage}:tail",
+                    f"{stage}:{crop_done}:tail",
+                    text,
+                    True,
+                )
+        text = (
+            f"{prefix}... ({_format_elapsed(stage_elapsed)}) | "
+            f"总耗时 {_format_elapsed(elapsed)}"
+        )
+        return (
+            f"stage:{stage_index}:{stage}",
+            f"{stage}",
+            text,
+            True,
+        )
+
+    queued_ids = health.get("queued_job_ids")
+    if isinstance(queued_ids, list) and job_id in queued_ids:
+        pos = queued_ids.index(job_id)
+        active_id = health.get("active_job_id")
+        ahead = pos + (1 if active_id or isinstance(active_job, Mapping) else 0)
+        text = (
+            f"[排队中] 前方还有 {ahead} 个任务 "
+            f"(已等待 {_format_elapsed(wait_elapsed_seconds)})"
+        )
+        return ("queued", f"queued:{ahead}", text, True)
+    return None
+
+
+def _wait_with_progress(
+    client: Any,
+    job_id: str,
+    *,
+    stream: Any = None,
+    poll_interval: float = 0.25,
+    initial_delay: float = 0.15,
+) -> dict[str, Any]:
+    target_stream = sys.stderr if stream is None else stream
+    is_tty = (
+        bool(hasattr(target_stream, "isatty") and target_stream.isatty())
+        and os.environ.get("TERM", "").lower() not in {"", "dumb"}
+    )
+    fetch_progress = getattr(client, "progress", None)
+    poller = fetch_progress if callable(fetch_progress) else client.health
+    stop_event = threading.Event()
+    wait_started = monotonic()
+    state: dict[str, object] = {
+        "stage_group": None,
+        "event_key": None,
+        "last_tty_draw": 0.0,
+        "printed": False,
+    }
+
+    def _poll() -> None:
+        if stop_event.wait(initial_delay):
+            return
+        while not stop_event.is_set():
+            try:
+                snapshot = poller(uuid.uuid4().hex)
+            except Exception:
+                snapshot = None
+            if isinstance(snapshot, Mapping):
+                formatted = format_job_progress(
+                    snapshot,
+                    job_id,
+                    wait_elapsed_seconds=monotonic() - wait_started,
+                )
+                if formatted is not None:
+                    stage_group, event_key, text, is_major = formatted
+                    now = monotonic()
+                    if is_tty:
+                        changed = event_key != state["event_key"]
+                        last_draw = float(state["last_tty_draw"])  # type: ignore[arg-type]
+                        if changed or (now - last_draw >= 1.0):
+                            if state["printed"]:
+                                if stage_group != state["stage_group"]:
+                                    target_stream.write("\n")
+                                else:
+                                    target_stream.write("\r\x1b[K")
+                            target_stream.write(text)
+                            target_stream.flush()
+                            state["stage_group"] = stage_group
+                            state["event_key"] = event_key
+                            state["last_tty_draw"] = now
+                            state["printed"] = True
+                    elif event_key != state["event_key"] and is_major:
+                        target_stream.write(text + "\n")
+                        target_stream.flush()
+                        state["stage_group"] = stage_group
+                        state["event_key"] = event_key
+                        state["printed"] = True
+            if stop_event.wait(poll_interval):
+                return
+
+    poll_thread = threading.Thread(
+        target=_poll,
+        name=f"cli-progress-{job_id}",
+        daemon=True,
+    )
+    poll_thread.start()
+    succeeded = False
+    try:
+        completed = client.wait(job_id, uuid.uuid4().hex)
+        succeeded = True
+        return completed
+    finally:
+        stop_event.set()
+        poll_thread.join(timeout=1.0)
+        if state["printed"]:
+            if succeeded:
+                raw_elapsed = (
+                    completed.get("elapsed_seconds")
+                    if "completed" in locals()
+                    and isinstance(completed, Mapping)
+                    else None
+                )
+                if (
+                    raw_elapsed is None
+                    and "completed" in locals()
+                    and isinstance(completed, Mapping)
+                ):
+                    nested = completed.get("result")
+                    if isinstance(nested, Mapping):
+                        raw_elapsed = nested.get("elapsed_seconds")
+                total_s = (
+                    float(raw_elapsed)
+                    if isinstance(raw_elapsed, (int, float))
+                    else monotonic() - wait_started
+                )
+                prefix = "\n" if is_tty else ""
+                target_stream.write(
+                    f"{prefix}完成，总耗时 {_format_elapsed(total_s)}\n"
+                )
+                target_stream.flush()
+            elif is_tty:
+                target_stream.write("\n")
+                target_stream.flush()
+
+
 def submit_to_service(args: argparse.Namespace, config) -> dict[str, object]:
     """Submit one CLI request, auto-starting a daemon, then wait for it."""
 
@@ -220,7 +498,7 @@ def submit_to_service(args: argparse.Namespace, config) -> dict[str, object]:
     job_id = accepted.get("job_id")
     if not isinstance(job_id, str) or not job_id:
         raise ServiceProtocolError("service did not return an accepted job id")
-    return client.wait(job_id, uuid.uuid4().hex)
+    return _wait_with_progress(client, job_id)
 
 
 def require_physical_gpu_zero(device: str) -> None:

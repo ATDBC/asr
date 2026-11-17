@@ -227,3 +227,9 @@ def test_protocol_tracklet_reassembly_defaults_none_and_rejects_non_bool():
                 "tracklet_reassembly": "yes",
             }
         )
+
+
+def test_protocol_accepts_progress_action_and_client_method(tmp_path):
+    parsed = parse_request({"id": "prog-1", "action": "progress"})
+    assert parsed.action == "progress"
+    assert parsed.identifier == "prog-1"

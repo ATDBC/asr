@@ -1671,3 +1671,77 @@ def test_narrowband_partner_floor_blocks_weak_large_absorption() -> None:
     x_spks = {c.speaker_id for c in clauses if c.start_ms in x_starts}
     assert len(x_spks) == 1
     assert next(iter(x_spks)) not in (clauses[0].speaker_id, clauses[1].speaker_id)
+
+
+def test_annotate_adjacent_speaker_changes_splits_cross_channel_after_long_none_gap() -> None:
+    from funasr_transcriber.hybrid_aligner import annotate_adjacent_speaker_changes
+
+    clauses = [
+        Clause(index=1, sentence_id=1, text="之前那句，", start_ms=0, end_ms=2000, words=()),
+        Clause(index=2, sentence_id=1, text="这单次还是三次？", start_ms=3000, end_ms=5000, words=()),
+        Clause(index=3, sentence_id=2, text="嗯，", start_ms=6000, end_ms=6300, words=()),
+        Clause(index=4, sentence_id=2, text="对。", start_ms=9000, end_ms=9300, words=()),
+        Clause(index=5, sentence_id=2, text="其实是这样的，", start_ms=10000, end_ms=13000, words=()),
+    ]
+    diar = (SpeakerSegment(1, 0, 14000),)
+    raw_nem = (
+        SpeakerSegment(1, 0, 2000),
+        SpeakerSegment(4, 3000, 5000),
+        SpeakerSegment(1, 10000, 13000),
+    )
+
+    out = annotate_adjacent_speaker_changes(clauses, diar, raw_nemotron_segments=raw_nem)
+    assert out[1].must_split_prev is True
+    assert out[1].scd_reason == "raw_nem_ch:1->4"
+    assert out[2].must_split_prev is False
+    assert out[3].must_split_prev is False
+    assert out[4].must_split_prev is True
+    assert out[4].scd_reason == "raw_nem_ch:4->1"
+
+
+def test_annotate_adjacent_speaker_changes_bridges_short_none_and_splits_return_to_prev_channel() -> None:
+    from funasr_transcriber.hybrid_aligner import annotate_adjacent_speaker_changes
+
+    clauses_bridge = [
+        Clause(index=1, sentence_id=1, text="皮脂膜的保护嘛。", start_ms=1000, end_ms=3000, words=()),
+        Clause(index=2, sentence_id=2, text="嗯，", start_ms=4200, end_ms=4400, words=()),
+        Clause(index=3, sentence_id=2, text="有一点点敏感。", start_ms=4500, end_ms=7000, words=()),
+    ]
+    diar_bridge = (
+        SpeakerSegment(1, 1000, 3500),
+        SpeakerSegment(2, 4100, 4450),
+        SpeakerSegment(1, 4450, 7500),
+    )
+    raw_nem_bridge = (
+        SpeakerSegment(1, 1000, 3000),
+        SpeakerSegment(1, 4500, 7000),
+    )
+    out_bridge = annotate_adjacent_speaker_changes(
+        clauses_bridge, diar_bridge, raw_nemotron_segments=raw_nem_bridge
+    )
+    assert out_bridge[1].must_split_prev is False
+    assert out_bridge[2].must_split_prev is False
+
+    clauses_return = [
+        Clause(index=1, sentence_id=1, text="第一段说话。", start_ms=0, end_ms=4000, words=()),
+        Clause(index=2, sentence_id=2, text="放下吧。", start_ms=7000, end_ms=8000, words=()),
+        Clause(index=3, sentence_id=2, text="在坐着是吧？", start_ms=11000, end_ms=12000, words=()),
+        Clause(index=4, sentence_id=3, text="第二段继续。", start_ms=12500, end_ms=15500, words=()),
+    ]
+    diar_return = (
+        SpeakerSegment(1, 0, 5000),
+        SpeakerSegment(2, 6500, 12200),
+        SpeakerSegment(1, 12400, 16000),
+    )
+    raw_nem_return = (
+        SpeakerSegment(1, 0, 4000),
+        SpeakerSegment(1, 12500, 15500),
+    )
+    out_return = annotate_adjacent_speaker_changes(
+        clauses_return, diar_return, raw_nemotron_segments=raw_nem_return
+    )
+    assert out_return[1].must_split_prev is True
+    assert out_return[1].scd_reason == "diar_spk:1->2"
+    assert out_return[2].must_split_prev is False
+    assert out_return[3].must_split_prev is True
+    assert out_return[3].scd_reason == "raw_nem_ch:none->1"

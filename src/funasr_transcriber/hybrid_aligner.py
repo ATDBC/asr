@@ -1212,13 +1212,14 @@ def annotate_adjacent_speaker_changes(
     ]
 
     annotated: list[Clause] = []
-    last_raw_ch: int | None = None
-    last_raw_end_ms: int = -100000
+    turn_raw_ch: int | None = None
+    prev_turn_raw_ch: int | None = None
 
     for i, c in enumerate(clauses):
         cur_raw = dom_raw[i]
         if i == 0:
             annotated.append(replace(c, index=1))
+            turn_raw_ch = cur_raw
         elif c.must_split_prev:
             annotated.append(
                 replace(
@@ -1227,23 +1228,34 @@ def annotate_adjacent_speaker_changes(
                     scd_reason=c.scd_reason or "mid_clause_split",
                 )
             )
+            if turn_raw_ch is not None:
+                prev_turn_raw_ch = turn_raw_ch
+            turn_raw_ch = cur_raw
         else:
             prev_c = clauses[i - 1]
-            prev_raw = dom_raw[i - 1]
-            ref_raw = (
-                prev_raw
-                if prev_raw is not None
-                else (last_raw_ch if (c.start_ms - last_raw_end_ms <= 2500) else None)
-            )
             must_split = False
             reason = "continuity"
 
-            if cur_raw is not None and ref_raw is not None:
-                if cur_raw != ref_raw:
+            if cur_raw is not None and turn_raw_ch is not None:
+                if cur_raw != turn_raw_ch:
                     must_split = True
-                    reason = f"raw_nem_ch:{ref_raw}->{cur_raw}"
+                    reason = f"raw_nem_ch:{turn_raw_ch}->{cur_raw}"
                 else:
                     reason = f"same_raw_nem_ch:{cur_raw}"
+            elif cur_raw is not None and prev_turn_raw_ch is not None:
+                if cur_raw == prev_turn_raw_ch:
+                    must_split = True
+                    reason = f"raw_nem_ch:none->{cur_raw}"
+                else:
+                    reason = f"same_raw_nem_ch:{cur_raw}"
+            elif (
+                cur_raw is None
+                and dom_raw[i - 1] is not None
+                and i + 1 < len(clauses)
+                and dom_raw[i + 1] == dom_raw[i - 1]
+                and (clauses[i + 1].start_ms - prev_c.end_ms) <= 2500
+            ):
+                reason = f"same_raw_nem_ch:{dom_raw[i - 1]}"
             elif dom_diar[i] is not None and dom_diar[i - 1] is not None:
                 if dom_diar[i] != dom_diar[i - 1]:
                     must_split = True
@@ -1267,10 +1279,12 @@ def annotate_adjacent_speaker_changes(
                     scd_reason=reason,
                 )
             )
-
-        if cur_raw is not None:
-            last_raw_ch = cur_raw
-            last_raw_end_ms = c.end_ms
+            if must_split:
+                if turn_raw_ch is not None:
+                    prev_turn_raw_ch = turn_raw_ch
+                turn_raw_ch = cur_raw
+            elif cur_raw is not None and turn_raw_ch is None:
+                turn_raw_ch = cur_raw
 
     return annotated
 

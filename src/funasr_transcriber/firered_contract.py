@@ -320,9 +320,12 @@ def normalize_official_result(
     for raw_word in raw_words:
         if not isinstance(raw_word, dict):
             raise FireRedContractError("official word must be an object")
+        word_text = str(raw_word.get("text") or "")
+        if not normalize_text(word_text):
+            continue
         words.append(
             {
-                "text": str(raw_word.get("text") or ""),
+                "text": word_text,
                 "start_ms": _milliseconds(
                     raw_word.get("start_ms"),
                     "word start_ms",
@@ -333,6 +336,8 @@ def normalize_official_result(
                 ),
             }
         )
+    if not words:
+        raise FireRedContractError("FireRed returned text without words")
     _validate_ranges(
         [
             (int(word["start_ms"]), int(word["end_ms"]))

@@ -181,3 +181,35 @@ def test_sentence_owners_linear_rejects_gap_without_nested_scan():
 
     with pytest.raises(FireRedContractError, match="exactly one sentence"):
         _sentence_owners_linear(tokens, sentences)
+
+
+def test_normalize_skips_empty_placeholder_timestamp_words():
+    raw = {
+        "uttid": "req-empty-word",
+        "text": "<unk>？",
+        "sentences": [
+            {
+                "start_ms": 100,
+                "end_ms": 500,
+                "text": "<unk>？",
+                "asr_confidence": 0.9,
+            },
+        ],
+        "vad_segments_ms": [(80, 520)],
+        "dur_s": 0.6,
+        "words": [
+            {"start_ms": 100, "end_ms": 200, "text": ""},
+            {"start_ms": 200, "end_ms": 250, "text": "   "},
+            {"start_ms": 250, "end_ms": 480, "text": "<unk>"},
+        ],
+    }
+
+    response = normalize_official_result("req-empty-word", raw)
+
+    assert [item["text"] for item in response["tokens"]] == ["<unk>？"]
+    validate_stable_response(response)
+
+    only_empty = deepcopy(raw)
+    only_empty["words"] = [{"start_ms": 100, "end_ms": 200, "text": ""}]
+    with pytest.raises(FireRedContractError, match="without words"):
+        normalize_official_result("req-only-empty", only_empty)

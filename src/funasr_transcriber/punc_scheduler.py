@@ -59,6 +59,8 @@ def assemble_punc_items(
         if not isinstance(raw_timestamp, (list, tuple)):
             raise ValueError("Punc timestamp must be a sequence")
         for word, start, end in raw_timestamp:
+            if not str(word).strip():
+                continue
             words.append({
                 "start_ms": int(float(start) * 1000 + start_ms),
                 "end_ms": int(float(end) * 1000 + start_ms),

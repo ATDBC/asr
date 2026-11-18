@@ -428,6 +428,8 @@ def _scheduled_process(
                 }
             )
         for word, start, end in asr_result.get("timestamp", []):
+            if not str(word).strip():
+                continue
             words.append(
                 {
                     "start_ms": int(float(start) * 1000 + start_ms),

@@ -1857,10 +1857,15 @@ class ServiceJobRunner:
                             channel_flip_timestamps_ms=(
                                 branches.channel_flip_timestamps_ms
                             ),
-                            turn_merge_gap_ms=int(
-                                round(
-                                    self.config.turns.merge_gap_seconds * 1000
+                            turn_merge_gap_ms=(
+                                int(
+                                    round(
+                                        self.config.turns.merge_gap_seconds
+                                        * 1000
+                                    )
                                 )
+                                if self.config.turns.clause_merge_enabled
+                                else None
                             ),
                             language=self.config.general.language,
                             **tracklet_callables,

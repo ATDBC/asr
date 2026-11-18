@@ -296,13 +296,17 @@ def test_word_boundary_split_on_mid_clause_speaker_switch() -> None:
     )
 
     res = align_asr_with_hybrid_diarization(asr, diarized)
-    assert len(res.transcript.turns) == 2
-    assert res.transcript.turns[0].speaker_id == 2
-    assert res.transcript.turns[0].text == "还是什么"
+    assert [(t.speaker_id, t.text) for t in res.transcript.turns] == [
+        (2, "还是什么"),
+        (1, "不排斥我很累，"),
+        (1, "你讲你的我听我的就行了。"),
+    ]
     assert res.transcript.turns[0].end_ms == 538280
-    assert res.transcript.turns[1].speaker_id == 1
-    assert res.transcript.turns[1].text == "不排斥我很累，你讲你的我听我的就行了。"
     assert res.transcript.turns[1].start_ms == 538280
+
+    merged = align_asr_with_hybrid_diarization(asr, diarized, turn_merge_gap_ms=1000)
+    assert len(merged.transcript.turns) == 2
+    assert merged.transcript.turns[1].text == "不排斥我很累，你讲你的我听我的就行了。"
 
 
 def test_word_boundary_split_with_short_gap_and_three_way_switch() -> None:
@@ -378,11 +382,16 @@ def test_zero_overlap_fallback_avoids_multi_speaker_sentence_vote_leak() -> None
     ]
 
     turns = align_clauses_with_diarization(clauses, diarized)
-    assert len(turns) == 2
-    assert turns[0].speaker_id == 2
-    assert turns[0].text == "前面说了很长一段话，"
-    assert turns[1].speaker_id == 1
-    assert turns[1].text == "我同意这个看法，嗯，可以这么做。"
+    assert [(t.speaker_id, t.text) for t in turns] == [
+        (2, "前面说了很长一段话，"),
+        (1, "我同意这个看法，"),
+        (1, "嗯，"),
+        (1, "可以这么做。"),
+    ]
+
+    merged_turns = align_clauses_with_diarization(clauses, diarized, turn_merge_gap_ms=1000)
+    assert len(merged_turns) == 2
+    assert merged_turns[1].text == "我同意这个看法，嗯，可以这么做。"
 
 
 def test_zero_overlap_fallback_uses_neighbor_beyond_proximity_window() -> None:
@@ -406,9 +415,20 @@ def test_zero_overlap_fallback_uses_neighbor_beyond_proximity_window() -> None:
         clause_speaker_scorer=scorer,
         max_proximity_ms=2000,
     )
-    assert len(turns) == 1
-    assert turns[0].speaker_id == 2
-    assert turns[0].text == "声学重打分句，短漏检词。"
+    assert [(t.speaker_id, t.text) for t in turns] == [
+        (2, "声学重打分句，"),
+        (2, "短漏检词。"),
+    ]
+
+    merged_turns = align_clauses_with_diarization(
+        clauses,
+        diarized,
+        clause_speaker_scorer=scorer,
+        max_proximity_ms=2000,
+        turn_merge_gap_ms=1000,
+    )
+    assert len(merged_turns) == 1
+    assert merged_turns[0].text == "声学重打分句，短漏检词。"
 
 
 def test_find_closest_segment_speaker_respects_max_distance() -> None:
@@ -453,11 +473,25 @@ def test_clause_speaker_scorer_overrides_monolithic_stretch_and_low_conf() -> No
     assert [(t.speaker_id, t.text) for t in turns] == [
         (1, "这是第一段，"),
         (2, "这是第二段插话，"),
-        (1, "这是短词，继续说话。"),
+        (1, "这是短词，"),
+        (1, "继续说话。"),
         (2, "漏检补充。"),
     ]
     assert turns[1].confidence == AlignmentConfidence.MEDIUM
-    assert turns[3].confidence == AlignmentConfidence.LOW
+    assert turns[4].confidence == AlignmentConfidence.LOW
+
+    merged_turns = align_clauses_with_diarization(
+        clauses,
+        diarized,
+        clause_speaker_scorer=scorer,
+        turn_merge_gap_ms=1000,
+    )
+    assert [(t.speaker_id, t.text) for t in merged_turns] == [
+        (1, "这是第一段，"),
+        (2, "这是第二段插话，"),
+        (1, "这是短词，继续说话。"),
+        (2, "漏检补充。"),
+    ]
 
 
 def test_clause_speaker_scorer_resolves_contested_and_handles_none_end_to_end() -> None:
@@ -500,18 +534,22 @@ def test_clause_speaker_scorer_resolves_contested_and_handles_none_end_to_end() 
     assert res_zero.transcript.turns[0].speaker_id == 1
 
 
-def test_default_turn_merge_gap_ms_is_1000() -> None:
+def test_default_turn_merge_gap_ms_is_disabled() -> None:
     diarized = (SpeakerSegment(1, 1000, 5000),)
-    clauses = [
+    touching_clauses = [
+        Clause(index=1, sentence_id=1, text="第一句，", start_ms=1000, end_ms=1800, words=()),
+        Clause(index=2, sentence_id=1, text="第二句。", start_ms=1800, end_ms=2600, words=()),
+    ]
+    gapped_clauses = [
         Clause(index=1, sentence_id=1, text="第一句，", start_ms=1000, end_ms=1800, words=()),
         Clause(index=2, sentence_id=1, text="第二句。", start_ms=3000, end_ms=4000, words=()),
     ]
 
-    default_turns = align_clauses_with_diarization(clauses, diarized)
-    assert len(default_turns) == 2
-
-    explicit_turns = align_clauses_with_diarization(clauses, diarized, turn_merge_gap_ms=1500)
-    assert len(explicit_turns) == 1
+    assert len(align_clauses_with_diarization(touching_clauses, diarized)) == 2
+    assert len(align_clauses_with_diarization(touching_clauses, diarized, turn_merge_gap_ms=-1)) == 2
+    assert len(align_clauses_with_diarization(touching_clauses, diarized, turn_merge_gap_ms=0)) == 1
+    assert len(align_clauses_with_diarization(gapped_clauses, diarized)) == 2
+    assert len(align_clauses_with_diarization(gapped_clauses, diarized, turn_merge_gap_ms=1500)) == 1
 
 
 def test_source_a_right_overlap_evaluates_full_right_end_across_trailing_gap() -> None:
@@ -1496,3 +1534,140 @@ def test_assign_speakers_by_constrained_tracklets_prewarms_turn_spans() -> None:
     )
     assert ok is True
     assert prewarmed == [[(0, 4000), (4500, 9000), (9500, 14000), (14500, 19000)]]
+
+
+
+def test_co_channel_split_converging_tracklets_do_not_lock_cannot_link() -> None:
+    # Turn at 8000ms transiently dips in embedding/F0 vs turn 0ms (triggers Gate 1),
+    # but subsequent turns in both tracklets converge to the same speaker (>0.62, <25Hz).
+    clauses = [
+        Clause(index=1, sentence_id=1, text="A0，", start_ms=0, end_ms=4200, words=(), must_split_prev=False),
+        Clause(index=2, sentence_id=2, text="B0，", start_ms=4500, end_ms=7800, words=(), must_split_prev=True, scd_reason="raw_nem_ch:2->1"),
+        Clause(index=3, sentence_id=3, text="A1，", start_ms=8000, end_ms=11500, words=(), must_split_prev=True, scd_reason="raw_nem_ch:1->2"),
+        Clause(index=4, sentence_id=4, text="B1，", start_ms=12000, end_ms=15500, words=(), must_split_prev=True, scd_reason="raw_nem_ch:2->1"),
+        Clause(index=5, sentence_id=5, text="A2，", start_ms=16000, end_ms=22500, words=(), must_split_prev=True, scd_reason="raw_nem_ch:1->2"),
+        Clause(index=6, sentence_id=6, text="B2，", start_ms=23000, end_ms=27000, words=(), must_split_prev=True, scd_reason="raw_nem_ch:2->1"),
+        Clause(index=7, sentence_id=7, text="A3。", start_ms=27500, end_ms=34000, words=(), must_split_prev=True, scd_reason="raw_nem_ch:1->2"),
+    ]
+    raw_nem = (
+        SpeakerSegment(2, 0, 4200),
+        SpeakerSegment(1, 4500, 7800),
+        SpeakerSegment(2, 8000, 11500),
+        SpeakerSegment(1, 12000, 15500),
+        SpeakerSegment(2, 16000, 22500),
+        SpeakerSegment(1, 23000, 27000),
+        SpeakerSegment(2, 27500, 34000),
+    )
+    emb_b = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    emb_a_dip = np.array([0.0, 0.30, float(np.sqrt(1.0 - 0.09))], dtype=np.float32)
+    emb_a_main = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+    def emb_ext(s: int, _e: int):
+        if s in (4500, 12000, 23000):
+            return emb_b
+        if s == 8000:
+            return emb_a_dip
+        return emb_a_main
+
+    def f0_ext(s: int, _e: int):
+        if s in (4500, 12000, 23000):
+            return 140.0
+        if s == 8000:
+            return 240.0
+        return 210.0
+
+    ok = assign_speakers_by_constrained_tracklets(
+        clauses,
+        raw_nem,
+        [],
+        emb_ext,
+        span_pitch_extractor=f0_ext,
+    )
+    assert ok is True
+    assert clauses[0].speaker_id == clauses[2].speaker_id == clauses[4].speaker_id == clauses[6].speaker_id
+    assert clauses[1].speaker_id == clauses[3].speaker_id == clauses[5].speaker_id
+    assert clauses[0].speaker_id != clauses[1].speaker_id
+
+
+def test_narrowband_partner_floor_blocks_weak_large_absorption() -> None:
+    # Narrowband speakers A and B (>100s each) alternate >=30 times with high inter-speaker cosine (0.80).
+    # Later unrelated speaker C (>=20s, >=5 clauses, cos=0.68 to B) must NOT be absorbed into B.
+    clauses: list[Clause] = []
+    raw_nem: list[SpeakerSegment] = []
+    t_ms = 0
+    for idx in range(60):
+        ch = 1 if idx % 2 == 0 else 2
+        dur = 4000
+        clauses.append(
+            Clause(
+                index=idx + 1,
+                sentence_id=idx + 1,
+                text=f"轮{idx}。",
+                start_ms=t_ms,
+                end_ms=t_ms + dur,
+                words=(),
+                must_split_prev=(idx > 0),
+                scd_reason=f"raw_nem_ch:{3 - ch}->{ch}" if idx > 0 else "init",
+            )
+        )
+        raw_nem.append(SpeakerSegment(ch, t_ms, t_ms + dur))
+        t_ms += dur + 500
+    # Wait >30s then add speaker C (5 turns x 4500ms = 22.5s >= 20s) separated by A turns
+    # so all 5 turns of C form a single coherent tracklet with raw_cos = 0.68 to B.
+    t_ms += 35000
+    x_starts: list[int] = []
+    a_late_starts: list[int] = []
+    for k in range(5):
+        x_starts.append(t_ms)
+        dur = 4500
+        clauses.append(
+            Clause(
+                index=len(clauses) + 1,
+                sentence_id=len(clauses) + 1,
+                text=f"外{k}。",
+                start_ms=t_ms,
+                end_ms=t_ms + dur,
+                words=(),
+                must_split_prev=True,
+                scd_reason="raw_nem_ch:2->3" if k == 0 else "raw_nem_ch:1->3",
+            )
+        )
+        raw_nem.append(SpeakerSegment(3, t_ms, t_ms + dur))
+        t_ms += dur + 500
+        if k < 4:
+            a_late_starts.append(t_ms)
+            clauses.append(
+                Clause(
+                    index=len(clauses) + 1,
+                    sentence_id=len(clauses) + 1,
+                    text=f"应{k}。",
+                    start_ms=t_ms,
+                    end_ms=t_ms + 1500,
+                    words=(),
+                    must_split_prev=True,
+                    scd_reason="raw_nem_ch:3->1",
+                )
+            )
+            raw_nem.append(SpeakerSegment(1, t_ms, t_ms + 1500))
+            t_ms += 2000
+
+    emb_a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+    # cos(A, B) = 0.80
+    emb_b = np.array([0.80, 0.60, 0.0], dtype=np.float32)
+    # cos(C, B) = 0.80*0.40 + 0.60*0.60 = 0.68 (< 0.80 - 0.05 = 0.75)
+    rem = float(np.sqrt(max(0.0, 1.0 - 0.40**2 - 0.60**2)))
+    emb_x = np.array([0.40, 0.60, rem], dtype=np.float32)
+
+    def emb_ext(s: int, _e: int):
+        if s in x_starts:
+            return emb_x
+        if s in a_late_starts:
+            return emb_a
+        return emb_a if ((s // 4500) % 2 == 0) else emb_b
+
+    ok = assign_speakers_by_constrained_tracklets(clauses, raw_nem, [], emb_ext)
+    assert ok is True
+    assert len({c.speaker_id for c in clauses}) == 3
+    x_spks = {c.speaker_id for c in clauses if c.start_ms in x_starts}
+    assert len(x_spks) == 1
+    assert next(iter(x_spks)) not in (clauses[0].speaker_id, clauses[1].speaker_id)

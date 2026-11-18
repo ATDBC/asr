@@ -57,6 +57,7 @@ nearest_gap_ms = 300
 
 [turns]
 merge_gap_seconds = 1.0
+clause_merge_enabled = false
 
 [service]
 queue_limit = 16

@@ -75,7 +75,10 @@ DEFAULTS: dict[str, dict[str, Any]] = {
         "medium_coverage_ratio": 0.50,
         "nearest_gap_ms": 300,
     },
-    "turns": {"merge_gap_seconds": 1.0},
+    "turns": {
+        "merge_gap_seconds": 1.0,
+        "clause_merge_enabled": False,
+    },
     "service": {
         "queue_limit": 16,
         "startup_timeout_seconds": 180,
@@ -195,6 +198,7 @@ class VadConfig:
 @dataclass(frozen=True, slots=True)
 class TurnConfig:
     merge_gap_seconds: float
+    clause_merge_enabled: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -467,7 +471,10 @@ def _build(values: dict[str, dict[str, Any]]) -> AppConfig:
             ),
         ),
         alignment=AlignmentConfig(**values["alignment"]),
-        turns=TurnConfig(**values["turns"]),
+        turns=TurnConfig(
+            merge_gap_seconds=float(values["turns"]["merge_gap_seconds"]),
+            clause_merge_enabled=bool(values["turns"]["clause_merge_enabled"]),
+        ),
         service=ServiceConfig(
             queue_limit=int(values["service"]["queue_limit"]),
             startup_timeout_seconds=int(

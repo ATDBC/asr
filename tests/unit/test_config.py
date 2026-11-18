@@ -430,3 +430,12 @@ def test_nemotron_tracklet_reassembly_defaults_true_and_can_disable(tmp_path: Pa
     legacy_cfg = load_config(path)
     assert legacy_cfg.nemotron.tracklet_reassembly is False
     assert config_fingerprint(default_cfg) != config_fingerprint(legacy_cfg)
+
+
+def test_default_turns_clause_merge_is_disabled():
+    config = load_config()
+    assert config.turns.merge_gap_seconds == 1.0
+    assert config.turns.clause_merge_enabled is False
+
+    enabled = load_config(cli_overrides={"turns.clause_merge_enabled": True})
+    assert enabled.turns.clause_merge_enabled is True

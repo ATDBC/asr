@@ -1645,28 +1645,30 @@ def assign_speakers_by_constrained_tracklets(
             tracklet_ch.append(dom_ch)
             active_by_key[key] = tid
             if split_from_cand is not None:
+                # Defer Cannot-Link / split promotion until tracklet centroids stabilize.
                 co_channel_splits.append((split_from_cand, tid))
-                co_channel_split_tids.add(split_from_cand)
-                co_channel_split_tids.add(tid)
         turn_to_tracklet.append(tid)
 
     # Build handoff_counts and Cannot-Link constraints
     n_tracklets = len(tracklets)
     cannot_link: dict[int, set[int]] = {tid: set() for tid in range(n_tracklets)}
-    handoff_counts: dict[tuple[int, int], int] = {}
+    adj_handoff_counts: dict[tuple[int, int], int] = {}
 
-    def _add_cannot_link(ta: int, tb: int) -> None:
+    def _add_cannot_link(ta: int, tb: int, *, is_adjacent: bool = False) -> None:
         if ta == tb:
             return
         cannot_link[ta].add(tb)
         cannot_link[tb].add(ta)
-        pair = (min(ta, tb), max(ta, tb))
-        handoff_counts[pair] = handoff_counts.get(pair, 0) + 1
+        if is_adjacent:
+            pair = (min(ta, tb), max(ta, tb))
+            adj_handoff_counts[pair] = adj_handoff_counts.get(pair, 0) + 1
 
     for t_idx in range(1, n_turns):
-        _add_cannot_link(turn_to_tracklet[t_idx - 1], turn_to_tracklet[t_idx])
-    for ta, tb in co_channel_splits:
-        _add_cannot_link(ta, tb)
+        _add_cannot_link(
+            turn_to_tracklet[t_idx - 1],
+            turn_to_tracklet[t_idx],
+            is_adjacent=True,
+        )
 
     tracklet_spans = [
         (turn_starts[members[0]], turn_ends[members[-1]])
@@ -1744,6 +1746,29 @@ def assign_speakers_by_constrained_tracklets(
             tracklet_centroid[tid] = cent
         tracklet_f0[tid] = _turns_f0(members)
 
+    # Lock co-channel splits only if accumulated tracklet centroids/F0 still diverge;
+    # transient single-turn fluctuations that converge acoustically should re-merge cleanly.
+    for ta, tb in co_channel_splits:
+        ca_vec = tracklet_centroid.get(ta)
+        cb_vec = tracklet_centroid.get(tb)
+        fa_val = tracklet_f0.get(ta)
+        fb_val = tracklet_f0.get(tb)
+        f0_diff_ab = (
+            abs(fa_val - fb_val)
+            if (fa_val is not None and fb_val is not None)
+            else 0.0
+        )
+        if (
+            ca_vec is not None
+            and cb_vec is not None
+            and float(np.dot(ca_vec, cb_vec)) >= 0.62
+            and f0_diff_ab < 25.0
+        ):
+            continue
+        _add_cannot_link(ta, tb)
+        co_channel_split_tids.add(ta)
+        co_channel_split_tids.add(tb)
+
     candidate_tids = [
         tid for tid in range(n_tracklets)
         if tid in tracklet_centroid
@@ -1801,8 +1826,35 @@ def assign_speakers_by_constrained_tracklets(
                     cluster_cl[x].add(keep_cid)
         cluster_cl.pop(drop_cid, None)
 
+    def _cluster_adj_handoffs(mems_a: Sequence[int], mems_b: Sequence[int]) -> int:
+        return sum(
+            adj_handoff_counts.get((min(ta, tb), max(ta, tb)), 0)
+            for ta in mems_a
+            for tb in mems_b
+        )
+
     while len(clusters) > 1:
         cids = sorted(clusters.keys())
+        # In narrowband/degraded recordings, two guaranteed-distinct frequent speakers
+        # can exhibit high inter-speaker cosine (>= 0.75). Avoid absorbing large (>=20s)
+        # chunks into a core cluster below that empirically observed floor.
+        partner_floor: dict[int, float] = {}
+        for cid in cids:
+            if cluster_durs[cid] < 100000:
+                continue
+            max_p_cos = -1.0
+            for other in cluster_cl[cid]:
+                if (
+                    other in clusters
+                    and cluster_durs[other] >= 60000
+                    and _cluster_adj_handoffs(clusters[cid], clusters[other]) >= 30
+                ):
+                    p_cos = float(np.dot(cluster_centroids[cid], cluster_centroids[other]))
+                    if p_cos >= 0.75:
+                        max_p_cos = max(max_p_cos, p_cos)
+            if max_p_cos > 0.0:
+                partner_floor[cid] = max_p_cos
+
         best_pair: tuple[int, int] | None = None
         best_sim = -1.0
         for i, ca in enumerate(cids):
@@ -1814,7 +1866,20 @@ def assign_speakers_by_constrained_tracklets(
                 if cb in cl_a or ca in cluster_cl[cb]:
                     continue
                 th = 0.58 if (dur_a >= 25000 and cluster_durs[cb] >= 25000) else 0.52
-                sim = float(np.dot(cent_a, cluster_centroids[cb])) + _pitch_bonus(
+                raw_sim = float(np.dot(cent_a, cluster_centroids[cb]))
+                if (
+                    ca in partner_floor
+                    and cluster_durs[cb] >= 20000
+                    and raw_sim < partner_floor[ca] - 0.05
+                ):
+                    continue
+                if (
+                    cb in partner_floor
+                    and dur_a >= 20000
+                    and raw_sim < partner_floor[cb] - 0.05
+                ):
+                    continue
+                sim = raw_sim + _pitch_bonus(
                     f0_a, cluster_f0s[cb], strict=False
                 )
                 if sim >= th and sim > best_sim:
@@ -2126,7 +2191,7 @@ def _align_split_clauses_with_diarization(
     split_clauses: list[Clause],
     diarized_segments: Sequence[SpeakerSegment],
     *,
-    turn_merge_gap_ms: int = 1000,
+    turn_merge_gap_ms: int | None = None,
     default_speaker: int = 1,
     clause_speaker_scorer: ClauseSpeakerScorer | None = None,
     noisy_intervals_ms: Sequence[tuple[int, int]] | None = None,
@@ -2367,7 +2432,9 @@ def _align_split_clauses_with_diarization(
             curr_overlap = ov
             curr_conf = conf
         elif (
-            curr_spk == spk
+            turn_merge_gap_ms is not None
+            and turn_merge_gap_ms >= 0
+            and curr_spk == spk
             and not c.must_split_prev
             and (c.start_ms - curr_end <= turn_merge_gap_ms)
         ):
@@ -2395,7 +2462,7 @@ def align_clauses_with_diarization(
     clauses: Sequence[Clause],
     diarized_segments: Sequence[SpeakerSegment],
     *,
-    turn_merge_gap_ms: int = 1000,
+    turn_merge_gap_ms: int | None = None,
     default_speaker: int = 1,
     clause_speaker_scorer: ClauseSpeakerScorer | None = None,
     noisy_intervals_ms: Sequence[tuple[int, int]] | None = None,
@@ -2445,7 +2512,7 @@ def _build_scd_report_from_split_clauses(
     *,
     raw_nemotron_segments: Sequence[SpeakerSegment] | None = None,
     noisy_intervals_ms: Sequence[tuple[int, int]] | None = None,
-    turn_merge_gap_ms: int = 1000,
+    turn_merge_gap_ms: int | None = None,
 ) -> dict[str, object]:
     """Format pure Adjacent Speaker-Change Detection (SCD-only) report from split clauses."""
     from .exporters import format_timestamp
@@ -2494,6 +2561,8 @@ def _build_scd_report_from_split_clauses(
         if (
             scd_turns
             and decision == "SAME"
+            and turn_merge_gap_ms is not None
+            and turn_merge_gap_ms >= 0
             and (c.start_ms - int(scd_turns[-1]["end_ms"])) <= turn_merge_gap_ms
         ):
             scd_turns[-1]["end_ms"] = max(int(scd_turns[-1]["end_ms"]), c.end_ms)
@@ -2566,7 +2635,7 @@ def build_scd_report(
     noisy_intervals_ms: Sequence[tuple[int, int]] | None = None,
     channel_flip_timestamps_ms: Sequence[int] | None = None,
     pair_change_scorer: PairChangeScorer | None = None,
-    turn_merge_gap_ms: int = 1000,
+    turn_merge_gap_ms: int | None = None,
 ) -> dict[str, object]:
     """Build pure Adjacent Speaker-Change Detection (SCD-only) report without global speaker ID assignment."""
     base_clauses = (
@@ -2601,7 +2670,7 @@ def align_asr_with_hybrid_diarization(
     pair_change_scorer: PairChangeScorer | None = None,
     span_embedding_extractor: SpanEmbeddingExtractor | None = None,
     span_pitch_extractor: SpanPitchExtractor | None = None,
-    turn_merge_gap_ms: int = 1000,
+    turn_merge_gap_ms: int | None = None,
     language: str = "zh",
 ) -> HybridAlignmentResult:
     """Align a FireRed ``AsrResult`` using hybrid SCD + constrained Tracklet+F0 diarization."""

@@ -2236,12 +2236,17 @@ def _align_split_clauses_with_diarization(
     attributed_clauses: list[dict[str, object]] = []
     if used_constrained:
         for clause in split_clauses:
+            is_noisy = (
+                _intervals_overlap(clause.start_ms, clause.end_ms, norm_noisy)
+                if norm_noisy
+                else False
+            )
             attributed_clauses.append(
                 {
                     "clause": clause,
                     "speaker_id": clause.speaker_id,
                     "confidence": AlignmentConfidence.HIGH,
-                    "overlap": False,
+                    "overlap": is_noisy,
                 }
             )
     else:
@@ -2338,6 +2343,9 @@ def _align_split_clauses_with_diarization(
                     conf = AlignmentConfidence.LOW
 
                 last_known_speaker = best_spk
+
+            if norm_noisy and _intervals_overlap(clause.start_ms, clause.end_ms, norm_noisy):
+                has_overlap = True
 
             attributed_clauses.append(
                 {

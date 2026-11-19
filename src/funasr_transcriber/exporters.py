@@ -84,6 +84,7 @@ def export_transcript(
     text_content = "".join(
         (
             f"[{format_timestamp(turn.start_ms)}] "
+            f"{'[嘈杂] ' if turn.overlap else ''}"
             f"说话人{turn.speaker_id}：{turn.text}\n"
         )
         for turn in transcript.turns

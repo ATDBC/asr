@@ -125,3 +125,40 @@ def test_publish_does_not_report_failure_after_new_output_is_visible(
     publish_output_directory(staging, target, overwrite=True)
 
     assert (target / "transcript.txt").read_text("utf-8") == "new"
+def test_export_marks_noisy_overlap_turn(tmp_path: Path):
+    transcript = Transcript(
+        language="zh",
+        speaker_count=2,
+        turns=(
+            Turn(
+                index=1,
+                speaker_id=1,
+                start_ms=3_723_000,
+                end_ms=3_724_000,
+                text="超过一小时。",
+                source="primary_asr",
+                confidence=AlignmentConfidence.HIGH,
+                overlap=True,
+            ),
+            Turn(
+                index=2,
+                speaker_id=2,
+                start_ms=3_725_000,
+                end_ms=3_726_000,
+                text="正常发言。",
+                source="primary_asr",
+                confidence=AlignmentConfidence.HIGH,
+                overlap=False,
+            ),
+        ),
+        warnings=(),
+    )
+    export_transcript(transcript, tmp_path, overwrite=False)
+
+    assert (tmp_path / "transcript.txt").read_text(encoding="utf-8") == (
+        "[01:02:03] [嘈杂] 说话人1：超过一小时。\n"
+        "[01:02:05] 说话人2：正常发言。\n"
+    )
+    payload = json.loads((tmp_path / "transcript.json").read_text(encoding="utf-8"))
+    assert payload["turns"][0]["overlap"] is True
+    assert payload["turns"][1]["overlap"] is False

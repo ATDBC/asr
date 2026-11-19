@@ -1745,3 +1745,38 @@ def test_annotate_adjacent_speaker_changes_bridges_short_none_and_splits_return_
     assert out_return[2].must_split_prev is False
     assert out_return[3].must_split_prev is True
     assert out_return[3].scd_reason == "raw_nem_ch:none->1"
+def test_align_clauses_propagates_noisy_intervals_to_turn_overlap() -> None:
+    clauses = [
+        Clause(index=1, sentence_id=1, text="第一句正常，", start_ms=100, end_ms=2000, words=()),
+        Clause(index=2, sentence_id=2, text="第二句重叠嘈杂，", start_ms=2500, end_ms=4500, words=()),
+        Clause(index=3, sentence_id=3, text="第三句正常。", start_ms=5000, end_ms=7000, words=()),
+    ]
+    diar = (
+        SpeakerSegment(1, 0, 2200),
+        SpeakerSegment(2, 2300, 4700),
+        SpeakerSegment(1, 4800, 7200),
+    )
+    turns_fallback = align_clauses_with_diarization(
+        clauses,
+        diar,
+        noisy_intervals_ms=[(2600, 3200)],
+        turn_merge_gap_ms=None,
+    )
+    assert [t.overlap for t in turns_fallback] == [False, True, False]
+
+    # Also verify constrained tracklet path preserves noisy overlap
+    emb_ext = lambda s, e: np.array([1.0, 0.0], dtype=np.float32) if e <= 2200 or s >= 4800 else np.array([0.0, 1.0], dtype=np.float32)
+    raw_nem = (
+        SpeakerSegment(1, 100, 2000),
+        SpeakerSegment(2, 2500, 4500),
+        SpeakerSegment(1, 5000, 7000),
+    )
+    turns_constrained = align_clauses_with_diarization(
+        clauses,
+        diar,
+        noisy_intervals_ms=[(2600, 3200)],
+        raw_nemotron_segments=raw_nem,
+        span_embedding_extractor=emb_ext,
+        turn_merge_gap_ms=None,
+    )
+    assert [t.overlap for t in turns_constrained] == [False, True, False]

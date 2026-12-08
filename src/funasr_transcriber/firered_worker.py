@@ -1160,7 +1160,10 @@ def build_firered_system(
     """Construct the AED/Punc worker and its hosted speaker-VAD helper."""
 
     import torch
-    from .firered_compat import install_bf16_forced_align_compat
+    from .firered_compat import (
+        install_bf16_forced_align_compat,
+        install_fast_aed_compat,
+    )
     from fireredasr2s import FireRedAsr2System, FireRedAsr2SystemConfig
     from fireredasr2s.fireredasr2 import FireRedAsr2Config
     from fireredasr2s.fireredpunc import FireRedPuncConfig
@@ -1215,6 +1218,8 @@ def build_firered_system(
     system = FireRedAsr2System(config)
     system.punc_token_budget = int(punc_token_budget)
     system.punc_max_items = int(punc_max_items)
+    if getattr(system, 'asr', None) is not None:
+        install_fast_aed_compat(system.asr, device=device)
     if system.vad is not None:
         system.vad = GuardedVad(system.vad)
     return system

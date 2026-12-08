@@ -42,8 +42,9 @@
 
 - 绝不能停止、暂停、迁移、重启、详细检查或以其他方式管理其他项目的进程。
 - 可以只读使用 `nvidia-smi`；所有显存采样必须过滤到本项目登记的 PID。
-- GPU 工作只能在物理 GPU0 上进行。不能用 `CUDA_VISIBLE_DEVICES` 把其他 GPU 重映射为逻辑
-  `cuda:0`。
+- 生产 GPU 工作只能在物理 GPU0（`cuda:0`）上进行；经用户明确授权且目标 GPU 已由用户手动释放时，
+  受控离线基准/性能剖析可显式指定物理 GPU1（`cuda:1`），但仍不能用 `CUDA_VISIBLE_DEVICES` 把其他
+  GPU 重映射为逻辑 `cuda:0`。
 - `artifacts/release_validation_corpus` 必须保持 Git 忽略。生产输出放在专用输出目录，不能写回语料目录。
 - 执行删除或覆盖前，必须确认精确目标，并优先使用可恢复操作。
 

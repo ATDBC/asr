@@ -263,6 +263,27 @@ def test_client_passes_punc_microbatch_controls(tmp_path: Path):
     assert "32" in command
 
 
+def test_client_defaults_pytorch_expandable_segments_in_worker_env(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    client = FireRedWorkerClient(
+        worker_python=Path(sys.executable),
+        model_root=tmp_path / "models",
+        device="cuda:0",
+        timeout_seconds=1.0,
+        stderr_log_path=tmp_path / "worker.log",
+    )
+
+    monkeypatch.delenv("PYTORCH_CUDA_ALLOC_CONF", raising=False)
+    default_env = client._worker_env()
+    assert default_env["PYTORCH_CUDA_ALLOC_CONF"] == "expandable_segments:True"
+
+    monkeypatch.setenv("PYTORCH_CUDA_ALLOC_CONF", "max_split_size_mb:128")
+    override_env = client._worker_env()
+    assert override_env["PYTORCH_CUDA_ALLOC_CONF"] == "max_split_size_mb:128"
+
+
 @pytest.mark.parametrize(
     ("mode", "message"),
     (

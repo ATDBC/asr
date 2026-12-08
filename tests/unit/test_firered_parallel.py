@@ -298,7 +298,7 @@ def test_single_aed_owner_overlaps_weighted_batches_with_punc_and_records_peaks(
                     assert punc_completed.wait(timeout=1)
             return {
                 "aed_results": all_records,
-                "duration_ms": 33_000,
+                "duration_ms": 65_000,
                 "vad_segments_ms": vad,
                 "batch_metrics": batch_metrics,
             }
@@ -327,11 +327,11 @@ def test_single_aed_owner_overlaps_weighted_batches_with_punc_and_records_peaks(
     owner.start()
     result = owner.transcribe(
         tmp_path / "audio.wav",
-        [[index * 1_000, (index + 1) * 1_000] for index in range(33)],
+        [[index * 1_000, (index + 1) * 1_000] for index in range(65)],
     )
     owner.close()
 
-    assert result.text == "".join(f"{index}。" for index in range(33))
+    assert result.text == "".join(f"{index}。" for index in range(65))
     assert aed.started == punc.started == 1
     assert aed.closed == punc.closed == 1
     assert owner.pids == (101,)
@@ -386,7 +386,7 @@ def test_weighted_dual_aed_partitions_fixed_batches_and_streams_one_punc(
 
     result = owner.transcribe(
         tmp_path / "audio.wav",
-        [[index * 1_000, (index + 1) * 1_000] for index in range(64)],
+        [[index * 1_000, (index + 1) * 1_000] for index in range(65)],
     )
 
     plans = [
@@ -413,8 +413,8 @@ def test_weighted_dual_aed_partitions_fixed_batches_and_streams_one_punc(
     assert owner.status()["worker_count"] == 2
     assert len(plans) == 2
     assert all(plans)
-    assert planned_indices == list(range(64))
-    assert punc_indices == set(range(64))
+    assert planned_indices == list(range(65))
+    assert punc_indices == set(range(65))
     parallel = owner.last_response["metrics"]["parallel"]
     assert parallel["dispatch_mode"] == "concurrent"
     assert "memory" not in parallel

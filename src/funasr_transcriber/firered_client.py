@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import selectors
@@ -141,6 +142,11 @@ class FireRedWorkerClient:
             command.append("--disable-punc")
         return command
 
+    def _worker_env(self) -> dict[str, str]:
+        env = os.environ.copy()
+        env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+        return env
+
     def start(self) -> "FireRedWorkerClient":
         if self._process is not None:
             return self
@@ -158,6 +164,7 @@ class FireRedWorkerClient:
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=self._stderr,
+                env=self._worker_env(),
                 text=True,
                 encoding="utf-8",
                 errors="strict",

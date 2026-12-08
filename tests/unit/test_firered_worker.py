@@ -416,14 +416,14 @@ def test_plan_aed_batches_uses_explicit_weights():
 
 
 def test_plan_aed_batches_limits_size_without_losing_segments():
-    segments = [(float(index), float(index + 1)) for index in range(33)]
+    segments = [(float(index), float(index + 1)) for index in range(65)]
 
     first = worker_module.plan_aed_batches(segments)
     second = worker_module.plan_aed_batches(segments)
 
     assert first == second
-    assert [len(batch) for batch in first] == [1, 32]
-    assert sorted(item.index for batch in first for item in batch) == list(range(33))
+    assert [len(batch) for batch in first] == [1, 64]
+    assert sorted(item.index for batch in first for item in batch) == list(range(65))
 
 
 def test_plan_aed_batches_uses_exact_millisecond_capacity():
